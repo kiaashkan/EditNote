@@ -95,6 +95,18 @@ class FastEditorView @JvmOverloads constructor(
     private var measuredSum = 0L
     private var measuredCount = 0
 
+    // Item 115 — window state for very long unwrapped lines,
+    // parallel to lineHeights. winStart[line] is the window's first
+    // char relative to the line start (-1 = the cached layout covers
+    // the whole line); winPixelX[line] is that char's x (px) inside
+    // the line. Both are only meaningful while layoutCache[line]
+    // holds the layout built for that window — the cache is the
+    // source of truth, so a cache clear/eviction can leave stale
+    // values here and layoutForLine() rebuilds (and overwrites
+    // them) before anyone reads them.
+    private var winStart = IntArray(64) { -1 }
+    private var winPixelX = FloatArray(64)
+
     private fun rebuildLineIndex() {
         var capacity = 64
         var starts = IntArray(capacity)
@@ -115,6 +127,8 @@ class FastEditorView @JvmOverloads constructor(
         lineStarts = starts
         lineCount = count
         lineHeights = IntArray(max(64, count)) { -1 }
+        winStart = IntArray(max(64, count)) { -1 }
+        winPixelX = FloatArray(max(64, count))
         measuredSum = 0
         measuredCount = 0
         layoutCache.clear()
@@ -284,6 +298,11 @@ class FastEditorView @JvmOverloads constructor(
             hr++
         }
         lineHeights = heights
+        // Item 115: line indices shift here, so every window is
+        // dropped — windows are cheap to rebuild (bounded chars),
+        // unlike heights, which the code above preserves.
+        winStart = IntArray(max(64, needed + 8)) { -1 }
+        winPixelX = FloatArray(max(64, needed + 8))
         lineCount = needed
         // measuredSum/Count are approximations after edits; recompute
         // lazily is overkill — drop them to the known prefix only.
@@ -419,11 +438,19 @@ class FastEditorView @JvmOverloads constructor(
      */
     private fun resetLayoutState() {
         layoutCache.clear()
+        clearWindowState()
         for (i in lineHeights.indices) lineHeights[i] = -1
         measuredSum = 0
         measuredCount = 0
         anchorLine = 0
         anchorY = 0
+    }
+
+    /** Item 115: drop every recorded window (the layouts they
+     *  describe are gone too — callers rebuild on demand). */
+    private fun clearWindowState() {
+        for (i in winStart.indices) winStart[i] = -1
+        for (i in winPixelX.indices) winPixelX[i] = 0f
     }
 
     fun setTextSizePx(px: Float) {
@@ -639,7 +666,19 @@ class FastEditorView @JvmOverloads constructor(
         return false
     }
 
-    private fun layoutForLine(line: Int): StaticLayout {
+    /**
+     * Layout for [line]. [anchorOffset] is a document offset that
+     * must lie inside the laid-out text (cursor, tap, selection
+     * edge — callers pass the offset they are about to convert);
+     * [needCharsAfter] is how many chars past the anchor the caller
+     * needs laid out (the draw loop passes the viewport's width in
+     * chars). Both default to "whatever is cached / the line start".
+     */
+    private fun layoutForLine(
+        line: Int,
+        anchorOffset: Int = -1,
+        needCharsAfter: Int = 0
+    ): StaticLayout {
         // The wrap width depends on the gutter width, which grows
         // when the line count crosses a power of ten; cached layouts
         // built for another width are invalid.
@@ -660,9 +699,41 @@ class FastEditorView @JvmOverloads constructor(
             resetLayoutState()
         }
         lastLayoutAvail = availNow
-        layoutCache[line]?.let { return it }
-        val start = lineStart(line)
-        val end = lineEnd(line)
+        val docStart = lineStart(line)
+        val docEnd = lineEnd(line)
+        val lineLen = docEnd - docStart
+        // Item 115: with wrap off, a very long line is laid out as
+        // a WINDOW of LineWindow.WINDOW_CHARS around the anchor —
+        // never whole. A full StaticLayout over a ~100K-char line
+        // freezes the UI thread for seconds (KiA's ANR), and every
+        // keystroke rebuilds it because the edit invalidates the
+        // line's cache entry. The window's text is [start, end);
+        // everything below converts through its origin — see
+        // layoutWinStart()/layoutWinPixelX().
+        val windowed = !wordWrap && lineLen > LineWindow.LONG_LINE_CHARS
+        var winStartRel = -1
+        if (windowed) {
+            val anchorRel = anchorOffset.coerceIn(docStart, docEnd) - docStart
+            val cached = layoutCache[line]
+            val ws = winStart[line]
+            if (cached != null && ws >= 0) {
+                val winLen = cached.text?.length ?: 0
+                if (LineWindow.windowCovers(ws, winLen, anchorRel, needCharsAfter)) {
+                    return cached
+                }
+            }
+            winStartRel = LineWindow.windowStartFor(anchorRel, lineLen)
+        } else {
+            val cached = layoutCache[line]
+            // A stale windowed layout (line shrank below the
+            // threshold since it was built) must not be returned as
+            // a full-line one — fall through and rebuild.
+            if (cached != null && winStart[line] < 0) return cached
+        }
+        val start = docStart + if (winStartRel >= 0) winStartRel else 0
+        val end = if (winStartRel >= 0) {
+            start + LineWindow.WINDOW_CHARS
+        } else docEnd
         val raw = buffer.substring(start, end)
         // Complex-script lines (item 82) get the shaping-safe paint
         // when a non-default face (monospace) is in use.
@@ -796,6 +867,17 @@ class FastEditorView @JvmOverloads constructor(
             .setIncludePad(false)
             .build()
         layoutCache[line] = layout
+        // Item 115: record the window this layout covers (or -1 for
+        // a full-line layout). winPixelX is the window's first char
+        // measured from the line start — one native measure of the
+        // prefix, no copy. For cursive scripts it can sit a few px
+        // off the layout's own shaping (a mid-word window edge loses
+        // its joining form), which only ever shifts text at the far
+        // window edge — the visible region sits 512 chars inside it.
+        winStart[line] = winStartRel
+        winPixelX[line] = if (winStartRel >= 0) {
+            textPaint.measureText(buffer, docStart, start)
+        } else 0f
         val blockH = blockHeight(layout)
         val prevH = lineHeights[line]
         if (prevH < 0) {
@@ -806,6 +888,71 @@ class FastEditorView @JvmOverloads constructor(
         }
         lineHeights[line] = blockH
         return layout
+    }
+
+    // -- Item 115: window geometry ---------------------------------
+    // All three helpers are only valid right after layoutForLine()
+    // for the same line — the cache is the source of truth.
+
+    /** Document offset of the first char of [line]'s cached layout:
+     *  the line start for a full-line layout, the window start for
+     *  a windowed one. Every offset handed to the layout must be
+     *  translated by this. */
+    private fun layoutWinStart(line: Int): Int {
+        val ws = winStart[line]
+        return if (ws >= 0) lineStart(line) + ws else lineStart(line)
+    }
+
+    /** Pixel x (inside the line) of [line]'s cached layout start:
+     *  0 for a full-line layout, the measured prefix width for a
+     *  windowed one. Every x read from the layout must be shifted
+     *  by this to become a line-absolute x. */
+    private fun layoutWinPixelX(line: Int): Float =
+        if (winStart[line] >= 0) winPixelX[line] else 0f
+
+    /** Average px per char of [line] — from the cached layout when
+     *  there is one, else a short sample of the line itself. Only
+     *  used to ESTIMATE a char for a pixel position (window
+     *  picking); never for exact hit testing. */
+    private fun avgCharWidthPx(line: Int): Float {
+        val cached = layoutCache[line]
+        if (cached != null) {
+            val len = cached.text?.length ?: 0
+            if (len > 0) {
+                val w = cached.getLineWidth(0)
+                if (w > 0) return w / len
+            }
+        }
+        val s = lineStart(line)
+        val e = min(lineEnd(line), s + 64)
+        if (e > s) {
+            val w = textPaint.measureText(buffer, s, e)
+            if (w > 0) return w / (e - s)
+        }
+        return textPaint.measureText("a").coerceAtLeast(1f)
+    }
+
+    /** Document offset estimate for a line-absolute x (px) in
+     *  [line]: walks from the current window when one exists, else
+     *  from the line start, using the average char width. Only used
+     *  to pick a layout window — never for exact hit testing. */
+    private fun estimateOffsetAtX(line: Int, xPx: Float): Int {
+        val s = lineStart(line)
+        val e = lineEnd(line)
+        if (e <= s) return s
+        val avg = avgCharWidthPx(line).coerceAtLeast(0.5f)
+        val ws = winStart[line]
+        val baseChar: Int
+        val baseX: Float
+        if (ws >= 0) {
+            baseChar = s + ws
+            baseX = winPixelX[line]
+        } else {
+            baseChar = s
+            baseX = 0f
+        }
+        val est = baseChar + ((xPx - baseX) / avg).toInt()
+        return est.coerceIn(s, e)
     }
 
     private fun avgLineHeight(): Float =
@@ -898,8 +1045,10 @@ class FastEditorView @JvmOverloads constructor(
 
     private fun scrollToOffsetNow(offset: Int) {
         val line = lineOfOffset(offset)
-        val layout = layoutForLine(line)
-        val local = offset - lineStart(line)
+        // Item 115: the layout is built around the target offset,
+        // and every conversion goes through the window's origin.
+        val layout = layoutForLine(line, anchorOffset = offset)
+        val local = offset - layoutWinStart(line)
         val rowLine = layout.getLineForOffset(local)
         val yTop = lineTopPx(line) + layout.getLineTop(rowLine)
         val yBottom = yTop + (layout.getLineBottom(rowLine) - layout.getLineTop(rowLine))
@@ -910,7 +1059,7 @@ class FastEditorView @JvmOverloads constructor(
             yBottom > viewBottom -> scrollToY(yBottom - height * 2 / 3)
         }
         if (!wordWrap) {
-            val x = layout.getPrimaryHorizontal(local).toInt()
+            val x = (layoutWinPixelX(line) + layout.getPrimaryHorizontal(local)).toInt()
             val avail = width - gutterWidthPx() - paddingLeft - paddingRight
             if (x - scrollXPos > avail - 40) {
                 scrollXPos = (x - avail + 80).coerceAtLeast(0)
@@ -1035,7 +1184,24 @@ class FastEditorView @JvmOverloads constructor(
         val bottomLimit = height + lineHeightEstimate
 
         while (line < lineCount && y < bottomLimit) {
-            val layout = layoutForLine(line)
+            // Item 115: the layout may be a WINDOW of a very long
+            // line — anchor it on the visible left edge with room
+            // for the whole viewport to its right, and draw/convert
+            // through the window's origin (layoutWinStart /
+            // layoutWinPixelX). For short lines and wrapped text the
+            // window IS the line, so nothing changes there.
+            val availW = (width - gutterW - paddingLeft - paddingRight)
+                .coerceAtLeast(1)
+            val needChars = (availW /
+                avgCharWidthPx(line).coerceAtLeast(0.5f)).toInt() + 128
+            val layout = layoutForLine(
+                line,
+                anchorOffset = estimateOffsetAtX(line, scrollXPos.toFloat()),
+                needCharsAfter = needChars
+            )
+            val winStartDoc = layoutWinStart(line)
+            val winEndDoc = winStartDoc + (layout.text?.length ?: 0)
+            val lineTextLeft = (textLeft + layoutWinPixelX(line)).toInt()
             val start = lineStart(line)
             val end = lineEnd(line)
             // Everything text-side is clipped to the right of the
@@ -1048,11 +1214,11 @@ class FastEditorView @JvmOverloads constructor(
             val selA = selectionStart
             val selB = selectionEnd
             if (selB > selA && selA < end + 1 && selB > start) {
-                drawSelection(canvas, layout, start, selA, selB, textLeft, y)
+                drawSelection(canvas, layout, winStartDoc, selA, selB, lineTextLeft, y)
             }
             // Text.
             canvas.save()
-            canvas.translate(textLeft.toFloat(), y.toFloat())
+            canvas.translate(lineTextLeft.toFloat(), y.toFloat())
             textPaint.color = textColor
             complexPaint.color = textColor
             layout.draw(canvas)
@@ -1076,10 +1242,18 @@ class FastEditorView @JvmOverloads constructor(
             // the text area like everything else text-side.
             canvas.save()
             canvas.clipRect(gutterW, 0, width, height)
-            if (isFocused && line == cursorLine) {
-                val local = selEnd - start
+            // Item 115: the caret only draws when its offset is
+            // inside the laid-out window — outside it the caret is
+            // off-screen anyway (the window covers the viewport),
+            // and converting an out-of-window offset would place it
+            // at a wrong x. For full-line layouts the window is the
+            // line, so this guard changes nothing there.
+            if (isFocused && line == cursorLine &&
+                selEnd in winStartDoc..winEndDoc
+            ) {
+                val local = selEnd - winStartDoc
                 val row = layout.getLineForOffset(local)
-                val x = textLeft + layout.getPrimaryHorizontal(local)
+                val x = lineTextLeft + layout.getPrimaryHorizontal(local)
                 if (!readOnly && selStart == selEnd && cursorVisible) {
                     fillPaint.color = accentColor
                     canvas.drawRect(
@@ -1098,14 +1272,19 @@ class FastEditorView @JvmOverloads constructor(
             // whenever the view lost focus while the highlight (and
             // the selection itself) stayed.
             if (selStart != selEnd) {
-                if (selectionStart in start..end) {
+                // Item 115: a handle only records when its edge is
+                // inside the laid-out window — outside it the edge
+                // is off-screen (the window covers the viewport),
+                // and converting it would place the grip at a wrong
+                // x. For full-line layouts the window is the line.
+                if (selectionStart in winStartDoc..winEndDoc) {
                     startHandleDraw = handleGeometry(
-                        layout, selectionStart - start, textLeft, y
+                        layout, selectionStart - winStartDoc, lineTextLeft, y
                     )
                 }
-                if (selectionEnd in start..end) {
+                if (selectionEnd in winStartDoc..winEndDoc) {
                     endHandleDraw = handleGeometry(
-                        layout, selectionEnd - start, textLeft, y
+                        layout, selectionEnd - winStartDoc, lineTextLeft, y
                     )
                 }
             }
@@ -1140,12 +1319,15 @@ class FastEditorView @JvmOverloads constructor(
     private fun drawMagnifier(canvas: Canvas) {
         val off = magnifierOffset.coerceIn(0, buffer.length)
         val line = lineOfOffset(off)
-        val layout = layoutForLine(line)
-        val local = off - lineStart(line)
+        // Item 115: the loupe's line is laid out around the edge
+        // being dragged, through the window's origin.
+        val layout = layoutForLine(line, anchorOffset = off)
+        val local = off - layoutWinStart(line)
         val row = layout.getLineForOffset(local)
         val gutterW = gutterWidthPx()
         val textLeft = gutterW + paddingLeft - scrollXPos
-        val edgeX = textLeft + layout.getPrimaryHorizontal(local)
+        val edgeX = textLeft + layoutWinPixelX(line) +
+            layout.getPrimaryHorizontal(local)
         val lineY = lineTopEstimate(line) - scrollYPos + paddingTop
         val rowTop = lineY + layout.getLineTop(row)
         val rowBottom = lineY + layout.getLineBottom(row)
@@ -1195,16 +1377,25 @@ class FastEditorView @JvmOverloads constructor(
         val lastL = (line + 2).coerceAtMost(lineCount - 1)
         canvas.save()
         canvas.clipRect(gutterW, regionTop.toInt(), regionRight.toInt(), regionBottom.toInt())
+        // Item 115: neighbouring lines are laid out around the
+        // same line-absolute x as the edge, so the loupe shows the
+        // text next to the edge even on a very long line.
+        val edgeLineX = edgeX - textLeft
         while (l <= lastL) {
-            val lay = layoutForLine(l)
+            val lay = layoutForLine(
+                l,
+                anchorOffset = estimateOffsetAtX(l, edgeLineX),
+                needCharsAfter = 64
+            )
             val s = lineStart(l)
             val e = lineEnd(l)
             val ly = lineTopEstimate(l) - scrollYPos + paddingTop
+            val lTextLeft = (textLeft + layoutWinPixelX(l)).toInt()
             if (selB > selA && selA < e + 1 && selB > s) {
-                drawSelection(canvas, lay, s, selA, selB, textLeft, ly)
+                drawSelection(canvas, lay, layoutWinStart(l), selA, selB, lTextLeft, ly)
             }
             canvas.save()
-            canvas.translate(textLeft.toFloat(), ly.toFloat())
+            canvas.translate(lTextLeft.toFloat(), ly.toFloat())
             textPaint.color = textColor
             complexPaint.color = textColor
             lay.draw(canvas)
@@ -1380,6 +1571,7 @@ class FastEditorView @JvmOverloads constructor(
             // Wrap widths changed (rotation): every cached layout and
             // measured height is stale.
             layoutCache.clear()
+            clearWindowState()
             for (i in lineHeights.indices) lineHeights[i] = -1
             measuredSum = 0
             measuredCount = 0
@@ -1428,12 +1620,21 @@ class FastEditorView @JvmOverloads constructor(
             }
         }
         if (line >= lineCount) return buffer.length
-        val layout = layoutForLine(line)
+        // Item 115: localX is line-absolute; the layout is built
+        // around the tapped char, and the hit is converted through
+        // the window's origin.
+        val localX = x - gutterW - paddingLeft + scrollXPos
+        val layout = layoutForLine(
+            line,
+            anchorOffset = estimateOffsetAtX(line, localX),
+            needCharsAfter = 64
+        )
         val row = ((contentY - top).toInt()).coerceAtLeast(0)
         val visualRow = layout.getLineForVertical(row)
-        val localX = x - gutterW - paddingLeft + scrollXPos
-        val local = layout.getOffsetForHorizontal(visualRow, localX)
-        return (lineStart(line) + local).coerceIn(0, buffer.length)
+        val local = layout.getOffsetForHorizontal(
+            visualRow, localX - layoutWinPixelX(line)
+        )
+        return (layoutWinStart(line) + local).coerceIn(0, buffer.length)
     }
 
     private fun wordBounds(offset: Int): Pair<Int, Int> {
@@ -1504,7 +1705,16 @@ class FastEditorView @JvmOverloads constructor(
                 velocityX: Float, velocityY: Float
             ): Boolean {
                 val maxY = maxScrollY()
-                if (maxY > 0) {
+                // Item 115 round 2 (KiA): a file of one long line
+                // has maxScrollY == 0, so the old "maxY > 0" gate
+                // killed EVERY fling — a swipe stopped dead the
+                // moment the finger lifted, and scrolling felt
+                // heavy/slow next to any normal app. A horizontal
+                // fling is just as real when there is nothing to
+                // scroll vertically, so the gate is "either axis
+                // can move". (The grab-release fling below never
+                // had the gate.)
+                if (maxY > 0 || maxScrollX() > 0) {
                     // Platform physics, lightly damped (items 88+89
                     // test round): item 52's 1.3x boost made the
                     // glide travel ~1.7x farther than any native app
@@ -1694,10 +1904,14 @@ class FastEditorView @JvmOverloads constructor(
         for ((offset, which) in listOf(selectionStart to 1, selectionEnd to 2)) {
             val line = lineOfOffset(offset)
             val top = lineTopEstimate(line) - scrollYPos + paddingTop
-            val layout = layoutForLine(line)
-            val row = layout.getLineForOffset(offset - lineStart(line))
+            // Item 115: the handle's line is laid out around the
+            // edge, converted through the window's origin.
+            val layout = layoutForLine(line, anchorOffset = offset)
+            val local = offset - layoutWinStart(line)
+            val row = layout.getLineForOffset(local)
             val hx = gutterW + paddingLeft - scrollXPos +
-                layout.getPrimaryHorizontal(offset - lineStart(line))
+                layoutWinPixelX(line) +
+                layout.getPrimaryHorizontal(local)
             // The same centre the painter uses (item 102): the
             // grip circle hangs below the edge's row.
             val hy = top + layout.getLineBottom(row) + 10 * density
@@ -1976,10 +2190,12 @@ class FastEditorView @JvmOverloads constructor(
         val b = selectionEnd
         val lineA = lineOfOffset(a)
         val lineB = lineOfOffset(b)
-        val layoutA = layoutForLine(lineA)
-        val layoutB = layoutForLine(lineB)
-        val localA = a - lineStart(lineA)
-        val localB = b - lineStart(lineB)
+        // Item 115: each edge's line is laid out around that edge,
+        // converted through the window's origin.
+        val layoutA = layoutForLine(lineA, anchorOffset = a)
+        val layoutB = layoutForLine(lineB, anchorOffset = b)
+        val localA = a - layoutWinStart(lineA)
+        val localB = b - layoutWinStart(lineB)
         val rowA = layoutA.getLineForOffset(localA)
         val rowB = layoutB.getLineForOffset(localB)
         val top = lineTopEstimate(lineA) - scrollYPos + paddingTop +
@@ -1990,8 +2206,10 @@ class FastEditorView @JvmOverloads constructor(
         val left: Int
         val right: Int
         if (lineA == lineB) {
-            val xa = textLeft + layoutA.getPrimaryHorizontal(localA).toInt()
-            val xb = textLeft + layoutA.getPrimaryHorizontal(localB).toInt()
+            val xa = (textLeft + layoutWinPixelX(lineA) +
+                layoutA.getPrimaryHorizontal(localA)).toInt()
+            val xb = (textLeft + layoutWinPixelX(lineA) +
+                layoutA.getPrimaryHorizontal(localB)).toInt()
             left = min(xa, xb)
             right = max(xa, xb)
         } else {

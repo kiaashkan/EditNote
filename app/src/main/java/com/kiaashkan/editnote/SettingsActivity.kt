@@ -71,7 +71,7 @@ class SettingsActivity : BaseActivity() {
                     android.content.Intent(
                         android.content.Intent.ACTION_SENDTO,
                         android.net.Uri.parse(
-                            "mailto:Info@kiaashkan.kdns.fr?subject=$subject&body=$body"
+                            "mailto:info@kiaa.loc.cc?subject=$subject&body=$body"
                         )
                     )
                 )
