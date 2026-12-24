@@ -142,7 +142,6 @@
     <string name="chevron">›</string>
     <string name="no_email_app">Keine E-Mail-App verfügbar</string>
     <string name="no_browser">Kein Browser verfügbar</string>
-    <string name="large_file_status">Große Datei: Zeilenumbruch für flüssiges Scrollen deaktiviert</string>
     <string name="reread_failed_fmt">Datei konnte nicht erneut gelesen werden: %1$s</string>
     <string name="encoding_skipped">Kodierungswechsel übersprungen — das Dokument änderte sich beim erneuten Lesen</string>
     <string name="encoding_set_fmt">Kodierung: %1$s</string>

@@ -142,7 +142,6 @@
     <string name="chevron">›</string>
     <string name="no_email_app">没有可用的邮件应用</string>
     <string name="no_browser">没有可用的浏览器</string>
-    <string name="large_file_status">文件较大：已关闭自动换行以便流畅滚动</string>
     <string name="reread_failed_fmt">无法重新读取文件：%1$s</string>
     <string name="encoding_skipped">已跳过编码更改——文档在重新读取时发生了变化</string>
     <string name="encoding_set_fmt">编码：%1$s</string>

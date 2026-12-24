@@ -161,7 +161,6 @@
     <string name="no_browser">No browser available</string>
 
     <!-- Encoding re-read / reload flows -->
-    <string name="large_file_status">Large file: word wrap off for smooth scrolling</string>
     <string name="reread_failed_fmt">Could not re-read file: %1$s</string>
     <string name="encoding_skipped">Encoding change skipped — the document changed while it was being re-read</string>
     <string name="encoding_set_fmt">Encoding: %1$s</string>

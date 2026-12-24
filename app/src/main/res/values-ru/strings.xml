@@ -142,7 +142,6 @@
     <string name="chevron">›</string>
     <string name="no_email_app">Нет приложения почты</string>
     <string name="no_browser">Нет браузера</string>
-    <string name="large_file_status">Большой файл: перенос слов отключён для плавной прокрутки</string>
     <string name="reread_failed_fmt">Не удалось перечитать файл: %1$s</string>
     <string name="encoding_skipped">Смена кодировки пропущена — документ изменился во время перечитывания</string>
     <string name="encoding_set_fmt">Кодировка: %1$s</string>

@@ -17,8 +17,8 @@
 
         <ImageButton
             android:id="@+id/btnBack"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Back"
             android:src="@drawable/ic_arrow_back" />
@@ -50,24 +50,24 @@
 
         <ImageButton
             android:id="@+id/btnFileMenu"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="File menu"
             android:src="@drawable/ic_file_doc" />
 
         <ImageButton
             android:id="@+id/btnEditMenu"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Edit menu"
             android:src="@drawable/ic_edit" />
 
         <ImageButton
             android:id="@+id/btnEditorMenu"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Options menu"
             android:src="@drawable/ic_more_vert" />
@@ -116,6 +116,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:background="@null"
+            android:contentDescription="@string/find_label"
             android:hint="@string/find_hint"
             android:imeOptions="actionSearch"
             android:singleLine="true"
@@ -130,24 +131,24 @@
 
         <ImageButton
             android:id="@+id/btnFindBarPrev"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Previous match"
             android:src="@drawable/ic_arrow_up" />
 
         <ImageButton
             android:id="@+id/btnFindBarNext"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Next match"
             android:src="@drawable/ic_arrow_down" />
 
         <ImageButton
             android:id="@+id/btnFindBarClose"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Close find"
             android:src="@drawable/ic_close" />
@@ -176,9 +177,9 @@
             android:id="@+id/editor"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:paddingStart="10dp"
+            android:paddingLeft="10dp"
             android:paddingTop="12dp"
-            android:paddingEnd="40dp"
+            android:paddingRight="40dp"
             android:paddingBottom="24dp" />
     </LinearLayout>
 
@@ -186,7 +187,7 @@
         android:id="@+id/fastScroll"
         android:layout_width="30dp"
         android:layout_height="match_parent"
-        android:layout_gravity="end" />
+        android:layout_gravity="right" />
 
     <!-- Shown while a document loads in the background (item 64);
          file I/O no longer blocks the UI thread at open. -->
@@ -230,7 +231,7 @@
         <ImageButton
             android:id="@+id/btnOpenFile"
             android:layout_width="0dp"
-            android:layout_height="44dp"
+            android:layout_height="48dp"
             android:layout_weight="1"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Open file"
@@ -239,7 +240,7 @@
         <ImageButton
             android:id="@+id/btnUndo"
             android:layout_width="0dp"
-            android:layout_height="44dp"
+            android:layout_height="48dp"
             android:layout_weight="1"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Undo"
@@ -248,7 +249,7 @@
         <ImageButton
             android:id="@+id/btnRedo"
             android:layout_width="0dp"
-            android:layout_height="44dp"
+            android:layout_height="48dp"
             android:layout_weight="1"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Redo"
@@ -257,7 +258,7 @@
         <ImageButton
             android:id="@+id/btnFind"
             android:layout_width="0dp"
-            android:layout_height="44dp"
+            android:layout_height="48dp"
             android:layout_weight="1"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Find"
@@ -266,7 +267,7 @@
         <ImageButton
             android:id="@+id/btnSave"
             android:layout_width="0dp"
-            android:layout_height="44dp"
+            android:layout_height="48dp"
             android:layout_weight="1"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Save"
@@ -275,7 +276,7 @@
         <ImageButton
             android:id="@+id/btnCloseTab"
             android:layout_width="0dp"
-            android:layout_height="44dp"
+            android:layout_height="48dp"
             android:layout_weight="1"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Close tab"

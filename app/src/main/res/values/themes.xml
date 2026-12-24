@@ -36,13 +36,13 @@
         <item name="android:colorAccent">#006633</item>
     </style>
     <style name="Theme.EditNote.Light.Blue" parent="Theme.EditNote.Light.Orange">
-        <item name="android:colorAccent">#FFCCFF</item>
+        <item name="android:colorAccent">#C2185B</item>
     </style>
     <style name="Theme.EditNote.Light.Purple" parent="Theme.EditNote.Light.Orange">
         <item name="android:colorAccent">#4C0099</item>
     </style>
     <style name="Theme.EditNote.Light.Teal" parent="Theme.EditNote.Light.Orange">
-        <item name="android:colorAccent">#FFFFCC</item>
+        <item name="android:colorAccent">#7A5C00</item>
     </style>
     <style name="Theme.EditNote.Light.Mono" parent="Theme.EditNote.Light.Orange">
         <item name="android:colorAccent">#111111</item>
@@ -62,13 +62,13 @@
         <item name="android:colorBackgroundFloating">#1E1E20</item>
     </style>
     <style name="Theme.EditNote.Dark.Green" parent="Theme.EditNote.Dark.Orange">
-        <item name="android:colorAccent">#006633</item>
+        <item name="android:colorAccent">#66BB6A</item>
     </style>
     <style name="Theme.EditNote.Dark.Blue" parent="Theme.EditNote.Dark.Orange">
         <item name="android:colorAccent">#FFCCFF</item>
     </style>
     <style name="Theme.EditNote.Dark.Purple" parent="Theme.EditNote.Dark.Orange">
-        <item name="android:colorAccent">#4C0099</item>
+        <item name="android:colorAccent">#B388FF</item>
     </style>
     <style name="Theme.EditNote.Dark.Teal" parent="Theme.EditNote.Dark.Orange">
         <item name="android:colorAccent">#FFFFCC</item>

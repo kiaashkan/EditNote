@@ -193,6 +193,24 @@ class MainActivity : BaseActivity() {
             recreate()
             return
         }
+        // Audit High #6: a reminder that fired while notification
+        // permission was off is kept stored (ReminderReceiver no
+        // longer deletes it first). Once permission is on, deliver
+        // overdue ones through the receiver now.
+        if (Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            val now = System.currentTimeMillis()
+            Reminders(this).all()
+                .filter { it.triggerAt <= now }
+                .forEach { r ->
+                    sendBroadcast(
+                        Intent(this, ReminderReceiver::class.java)
+                            .putExtra(ReminderReceiver.EXTRA_URI, r.uri)
+                    )
+                }
+        }
         refresh()
     }
 
@@ -429,16 +447,12 @@ class MainActivity : BaseActivity() {
         if (speedDialOpen) closeSpeedDial() else finishAndRemoveTask()
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        // Item 75: on a genuine exit (Back from the root screen),
-        // end the process — nothing of EditNote stays resident.
-        // isFinishing is false for recreate() (theme/accent change)
-        // and for system-driven destroys, so those never kill.
-        if (isFinishing) {
-            android.os.Process.killProcess(android.os.Process.myPid())
-        }
-    }
+    // Audit High #3: no process-kill in onDestroy. Back
+    // already calls finishAndRemoveTask() (item 75: the task
+    // leaves Recents); killing the process could cut async
+    // SharedPreferences.apply() writes, a firing
+    // ReminderReceiver, or another open EditorActivity. The
+    // system reclaims the empty process on its own schedule.
 
     /** Modern card dialog for the new-file name (KiA, item 22: the stock
      *  AlertDialog looked cheap, with the input clipped at the edge). */
@@ -569,6 +583,8 @@ class MainActivity : BaseActivity() {
 
     private inner class RecentAdapter : BaseAdapter() {
 
+        private val ACTION_REMOVE_RECENT = 0x454E0001
+
         var onOpen: ((RecentFiles.Entry) -> Unit)? = null
         var onRemove: ((RecentFiles.Entry) -> Unit)? = null
 
@@ -684,6 +700,40 @@ class MainActivity : BaseActivity() {
                 if (openUri == entry.uri) closeOpenSwipe()
                 else onOpen?.invoke(entry)
             }
+            // Audit Accessibility High: swipe-to-delete had no
+            // non-gesture alternative. TalkBack gets a named
+            // custom action on the row that does the same removal.
+            view.contentDescription = entry.name
+            view.accessibilityDelegate =
+                object : View.AccessibilityDelegate() {
+                    override fun onInitializeAccessibilityNodeInfo(
+                        host: View,
+                        info: android.view.accessibility
+                            .AccessibilityNodeInfo
+                    ) {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        info.addAction(
+                            android.view.accessibility
+                                .AccessibilityNodeInfo.AccessibilityAction(
+                                    ACTION_REMOVE_RECENT,
+                                    getString(R.string.delete_label)
+                                )
+                        )
+                    }
+
+                    override fun performAccessibilityAction(
+                        host: View, action: Int,
+                        args: android.os.Bundle?
+                    ): Boolean {
+                        if (action == ACTION_REMOVE_RECENT) {
+                            onRemove?.invoke(entry)
+                            return true
+                        }
+                        return super.performAccessibilityAction(
+                            host, action, args
+                        )
+                    }
+                }
             // No long-press menu (KiA, item 84: removed — Open is a
             // tap, bookmark is the star, removal is the swipe).
             preview.text = getString(R.string.device_file)

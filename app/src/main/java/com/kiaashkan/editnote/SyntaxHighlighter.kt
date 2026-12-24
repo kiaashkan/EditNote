@@ -20,6 +20,19 @@ object SyntaxHighlighter {
 
     private const val MAX_LENGTH = 200_000
 
+    // Compiled once (audit Perf High: markConfig built two Regex
+    // objects PER LINE; markCss/markMarkdown rebuilt theirs per
+    // scan). Regex compilation is the expensive part, not matching.
+    private val CSS_PROPERTY_RE = Regex("([a-zA-Z-]+)\\s*:")
+    private val CSS_AT_RE = Regex("@[a-zA-Z-]+")
+    private val CONFIG_STRING_RE = Regex("\"[^\"]*\"|'[^']*'")
+    private val CONFIG_VALUE_RE = Regex("\\b(\\d+(\\.\\d+)?|true|false)\\b")
+    private val MD_HEADING_RE = Regex("(?m)^#{1,6}\\s.*$")
+    private val MD_CODE_RE = Regex("`[^`\\n]+`")
+    private val MD_FENCE_RE = Regex("(?ms)^```.*?(^```|\\z)")
+    private val MD_LINK_RE = Regex("\\[[^\\]]*\\]\\([^)]*\\)")
+    private val MD_LIST_RE = Regex("(?m)^\\s{0,3}([-*+]|\\d+\\.)\\s")
+
     class Lang(
         val id: String,
         val display: String,
@@ -250,6 +263,13 @@ object SyntaxHighlighter {
      * showed plain text. Weighted marker scores over the first
      * 6,000 chars; deliberately conservative so prose stays plain.
      * Returns null when nothing clears the bar.
+     *
+     * JSON is deliberately NOT sniffed (item 116, KiA 2026-12-05):
+     * JSON-shaped text is usually data, not code — his ChatGPT
+     * session dump (a .txt holding {"WARNING_BANNER":...,
+     * "accessToken":...}) got coloured and he said «کد نیست که».
+     * JSON still highlights through the .json extension or the
+     * manual syntax picker; only the content guess skips it.
      */
     fun detect(source: String): Lang? {
         val sample = source.take(6000)
@@ -290,21 +310,11 @@ object SyntaxHighlighter {
         add("css", hits("color:") * 2 + hits("margin:") * 2 +
             hits("padding:") * 2 + hits("@media") * 3 +
             hits("font-size:") * 2 + hits("display:") * 2)
-        // JSON: starts with a brace/bracket and is full of "key":
-        val trimmed = sample.trimStart()
-        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-            add("json", hits("\":") * 2 + hits("\": ") )
-        }
         // HTML without a doctype (fragments)
         add("html", hits("<div") * 2 + hits("<span") + hits("</") +
             hits("<script") * 2 + hits("<p>") )
         val best = scores.maxByOrNull { it.value } ?: return null
         if (best.value < 5) return null
-        // JSON only wins when code markers are absent (a JS object
-        // literal is not a JSON document).
-        if (best.key == "json" && (scores["javascript"] ?: 0) >= 3) {
-            return BY_ID["javascript"]
-        }
         return BY_ID[best.key]
     }
 
@@ -603,27 +613,64 @@ object SyntaxHighlighter {
         }
     }
 
-    /** JSON: keys in property colour, strings, numbers, literals. */
+    /** JSON: keys in property colour, strings, numbers, literals.
+     *  Audit Perf High: this was three regex passes, and the string
+     *  regex ("([^"\\]|\\.)*") recurses per character in the
+     *  Java regex engine — a long JSON string risks
+     *  StackOverflowError. One linear hand scan instead, which
+     *  also stops numbers/keywords inside strings being coloured. */
     private fun markJson(out: MutableList<Range>, src: String, style: EditorStyle) {
-        val stringRe = Regex("\"([^\"\\\\]|\\\\.)*\"")
-        stringRe.findAll(src).forEach { m ->
-            // Key or plain string? The next non-whitespace char
-            // decides. (Was: substring() of the whole remainder per
-            // match — O(n^2) on string-heavy JSON, KiA item 64.)
-            var k = m.range.last + 1
-            while (k < src.length && src[k].isWhitespace()) k++
-            val color = if (k < src.length && src[k] == ':') {
-                style.property
-            } else {
-                style.string
+        val n = src.length
+        var i = 0
+        while (i < n) {
+            val c = src[i]
+            when {
+                c == '"' -> {
+                    var j = i + 1
+                    while (j < n) {
+                        if (src[j] == '\\') { j += 2; continue }
+                        if (src[j] == '"') { j++; break }
+                        j++
+                    }
+                    val end = minOf(j, n)
+                    var k = end
+                    while (k < n && src[k].isWhitespace()) k++
+                    val color = if (k < n && src[k] == ':') {
+                        style.property
+                    } else style.string
+                    span(out, color, i, end)
+                    i = end
+                }
+                c.isDigit() || (c == '-' && i + 1 < n && src[i + 1].isDigit()) -> {
+                    var j = i
+                    if (src[j] == '-') j++
+                    while (j < n && src[j].isDigit()) j++
+                    if (j < n && src[j] == '.') {
+                        j++
+                        while (j < n && src[j].isDigit()) j++
+                    }
+                    if (j < n && (src[j] == 'e' || src[j] == 'E')) {
+                        var k = j + 1
+                        if (k < n && (src[k] == '+' || src[k] == '-')) k++
+                        if (k < n && src[k].isDigit()) {
+                            while (k < n && src[k].isDigit()) k++
+                            j = k
+                        }
+                    }
+                    span(out, style.number, i, j)
+                    i = j
+                }
+                c.isLetter() -> {
+                    var j = i
+                    while (j < n && src[j].isLetter()) j++
+                    val word = src.substring(i, j)
+                    if (word == "true" || word == "false" || word == "null") {
+                        span(out, style.keyword, i, j)
+                    }
+                    i = j
+                }
+                else -> i++
             }
-            span(out, color, m.range.first, m.range.last + 1)
-        }
-        Regex("\\b(-?\\d+(\\.\\d+)?([eE][+-]?\\d+)?)\\b").findAll(src).forEach {
-            span(out, style.number, it.range.first, it.range.last + 1)
-        }
-        Regex("\\b(true|false|null)\\b").findAll(src).forEach {
-            span(out, style.keyword, it.range.first, it.range.last + 1)
         }
     }
 
@@ -631,12 +678,12 @@ object SyntaxHighlighter {
     private fun markCss(out: MutableList<Range>, src: String, lang: Lang, style: EditorStyle) {
         scan(out, src, lang, style)
         // Property names: word followed by ':' inside a rule body.
-        Regex("([a-zA-Z-]+)\\s*:").findAll(src).forEach {
+        CSS_PROPERTY_RE.findAll(src).forEach {
             val g = it.groups[1] ?: return@forEach
             span(out, style.property, g.range.first, g.range.last + 1)
         }
         // At-rules.
-        Regex("@[a-zA-Z-]+").findAll(src).forEach {
+        CSS_AT_RE.findAll(src).forEach {
             span(out, style.keyword, it.range.first, it.range.last + 1)
         }
     }
@@ -666,10 +713,10 @@ object SyntaxHighlighter {
                         // Value side: strings, numbers, booleans.
                         val value = trimmed.substring(sep + 1)
                         val valueStart = pos + lead + sep + 1
-                        Regex("\"[^\"]*\"|'[^']*'").findAll(value).forEach {
+                        CONFIG_STRING_RE.findAll(value).forEach {
                             span(out, style.string, valueStart + it.range.first, valueStart + it.range.last + 1)
                         }
-                        Regex("\\b(\\d+(\\.\\d+)?|true|false)\\b").findAll(value).forEach {
+                        CONFIG_VALUE_RE.findAll(value).forEach {
                             val color = if (it.value in setOf("true", "false")) style.keyword else style.number
                             span(out, color, valueStart + it.range.first, valueStart + it.range.last + 1)
                         }
@@ -682,19 +729,19 @@ object SyntaxHighlighter {
 
     /** Markdown: headings, code, links, emphasis markers. */
     private fun markMarkdown(out: MutableList<Range>, src: String, style: EditorStyle) {
-        Regex("(?m)^#{1,6}\\s.*$").findAll(src).forEach {
+        MD_HEADING_RE.findAll(src).forEach {
             span(out, style.tag, it.range.first, it.range.last + 1)
         }
-        Regex("`[^`\\n]+`").findAll(src).forEach {
+        MD_CODE_RE.findAll(src).forEach {
             span(out, style.string, it.range.first, it.range.last + 1)
         }
-        Regex("(?ms)^```.*?(^```|\\z)").findAll(src).forEach {
+        MD_FENCE_RE.findAll(src).forEach {
             span(out, style.string, it.range.first, it.range.last + 1)
         }
-        Regex("\\[[^\\]]*\\]\\([^)]*\\)").findAll(src).forEach {
+        MD_LINK_RE.findAll(src).forEach {
             span(out, style.property, it.range.first, it.range.last + 1)
         }
-        Regex("(?m)^\\s{0,3}([-*+]|\\d+\\.)\\s").findAll(src).forEach {
+        MD_LIST_RE.findAll(src).forEach {
             span(out, style.number, it.range.first, it.range.last + 1)
         }
     }

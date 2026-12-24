@@ -56,13 +56,32 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <!-- Audit High #6: updates clear alarms and clock /
+                     timezone changes move wall-clock triggers;
+                     re-arm reminders on all of them. -->
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
 
+        <!-- Security (audit 2026-12-23, High): EditorActivity trusts
+             internal extras (external_uri/display_name/new_name) that
+             only EditNote itself may send, so it is NOT exported.
+             "Open with" from other apps lands on OpenFileActivity, a
+             trampoline that strips every extra and forwards only the
+             validated data URI + grant flags. -->
         <activity
             android:name=".EditorActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".OpenFileActivity"
             android:exported="true"
-            android:windowSoftInputMode="adjustResize">
+            android:excludeFromRecents="true"
+            android:label="@string/app_name"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <!-- Open text files from file managers and other apps.
                  Item 73 (KiA): besides text/*, the text formats that
                  Android files under application/* are listed too, so

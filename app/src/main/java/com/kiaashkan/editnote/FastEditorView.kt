@@ -32,6 +32,7 @@ import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedText
@@ -69,6 +70,7 @@ class FastEditorView @JvmOverloads constructor(
 ) : View(context, attrs), FastEditorView.ScrollSurface {
 
     companion object {
+        private const val ACTION_SELECT_ALL_CUSTOM = 0x454E0002
         // Build width for no-wrap line layouts (item 87 — see
         // layoutForLine): wide enough for any realistic line,
         // small enough to keep the native shaper correct.
@@ -126,6 +128,7 @@ class FastEditorView @JvmOverloads constructor(
         }
         lineStarts = starts
         lineCount = count
+        widestLinePx = -1
         lineHeights = IntArray(max(64, count)) { -1 }
         winStart = IntArray(max(64, count)) { -1 }
         winPixelX = FloatArray(max(64, count))
@@ -150,6 +153,77 @@ class FastEditorView @JvmOverloads constructor(
 
     fun textString(): String = buffer.toString()
     fun textLength(): Int = buffer.length
+    fun lineCountPublic(): Int = lineCount
+
+    /** O(1) offset of a 0-based line (audit Perf High: go-to-line
+     *  used to copy + split the whole document). */
+    fun offsetOfLine(line: Int): Int =
+        lineStarts[line.coerceIn(0, lineCount - 1)]
+
+    /** First [maxChars] chars — for language sniffing/stats, so a
+     *  huge file is never copied whole just to look at its head. */
+    fun textSample(maxChars: Int): String =
+        buffer.substring(0, minOf(maxChars, buffer.length))
+
+    /** (chars, words, lines) counted in place over the buffer —
+     *  no copy, no split (audit Perf High: showStats). */
+    fun textStats(): Triple<Int, Int, Int> {
+        var words = 0
+        var inWord = false
+        for (i in 0 until buffer.length) {
+            if (buffer[i].isWhitespace()) inWord = false
+            else if (!inWord) { inWord = true; words++ }
+        }
+        return Triple(
+            buffer.length, words,
+            if (buffer.isEmpty()) 0 else lineCount
+        )
+    }
+
+    /** Case-insensitive search over the buffer WITHOUT copying it
+     *  to a String first (audit Perf High: find copied the whole
+     *  file on every keystroke in the find field). */
+    fun indexOfIgnoreCase(query: String, from: Int): Int {
+        if (query.isEmpty()) return -1
+        val last = buffer.length - query.length
+        var i = from.coerceIn(0, maxOf(0, last + 1))
+        while (i <= last) {
+            if (matchesAt(query, i)) return i
+            i++
+        }
+        return -1
+    }
+
+    fun lastIndexOfIgnoreCase(query: String, from: Int): Int {
+        if (query.isEmpty()) return -1
+        var i = minOf(from, buffer.length - query.length)
+        while (i >= 0) {
+            if (matchesAt(query, i)) return i
+            i--
+        }
+        return -1
+    }
+
+    private fun matchesAt(query: String, at: Int): Boolean {
+        for (j in query.indices) {
+            if (!buffer[at + j].equals(query[j], ignoreCase = true)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun matchOffsets(query: String, cap: Int): List<Int> {
+        val out = mutableListOf<Int>()
+        var from = 0
+        while (out.size <= cap) {
+            val idx = indexOfIgnoreCase(query, from)
+            if (idx < 0) break
+            out.add(idx)
+            from = idx + 1
+        }
+        return out
+    }
 
     /** Programmatic load: no listener, selection reset by caller. */
     fun setTextContent(s: String) {
@@ -220,11 +294,10 @@ class FastEditorView @JvmOverloads constructor(
         val removedLines = lastLine - firstLine
         val charDelta = ins.length - (b - a)
         val deltaLines = ins.count { it == '\n' } - removedLines
-        // The edited lines' measured heights are stale.
-        for (l in firstLine..lastLine) {
-            if (l < lineHeights.size) lineHeights[l] = -1
-        }
+        // Edited lines' measured heights are retired inside
+        // spliceLineIndex (it owns the measured totals).
         buffer.replace(a, b, ins)
+        widestLinePx = -1
         spliceLineIndex(firstLine, removedLines, ins, a, charDelta)
         // Cache invalidation, surgical: with no line-count change the
         // indices do not shift, so only the edited lines lose their
@@ -246,8 +319,8 @@ class FastEditorView @JvmOverloads constructor(
         composingEnd = -1
         // Heights below the edit may have shifted; re-anchor at the
         // edited line with an estimated top (the draw refines it).
-        anchorLine = firstLine
         anchorY = lineTopEstimate(firstLine)
+        anchorLine = firstLine
         // Audit fix: an edit that shrinks the document (delete a
         // big chunk at the end) must not leave the scroll position
         // pointing into the void.
@@ -269,52 +342,73 @@ class FastEditorView @JvmOverloads constructor(
         editPos: Int,
         charDelta: Int
     ) {
-        val deltaLines = ins.count { it == '\n' } - removedLines
-        // Starts of the lines created by newlines inside the insert.
+        // Audit Perf High: this used to allocate three fresh arrays
+        // and loop over EVERY line (plus a full measured-height
+        // recount) on each keystroke. Now: same line count shifts
+        // starts in place; a line-count change memmoves the tail
+        // with System.arraycopy (growing geometrically when needed);
+        // measured totals adjust by only the lines touched.
         val newStarts = ArrayList<Int>()
         var idx = ins.indexOf('\n')
         while (idx >= 0) {
             newStarts.add(editPos + idx + 1)
             idx = ins.indexOf('\n', idx + 1)
         }
-        val tailIndex = firstLine + 1 + removedLines // first untouched old line
-        val needed = lineCount + deltaLines
-        val starts = IntArray(max(64, needed + 8))
-        System.arraycopy(lineStarts, 0, starts, 0, firstLine + 1)
-        var w = firstLine + 1
-        for (ns in newStarts) starts[w++] = ns
-        var r = tailIndex
-        while (r < lineCount) {
-            starts[w++] = lineStarts[r] + charDelta
-            r++
-        }
-        lineStarts = starts
-        val heights = IntArray(max(64, needed + 8)) { -1 }
-        System.arraycopy(lineHeights, 0, heights, 0, firstLine + 1)
-        var hw = firstLine + 1 + newStarts.size
-        var hr = tailIndex
-        while (hr < lineCount && hw < heights.size) {
-            heights[hw++] = lineHeights[hr]
-            hr++
-        }
-        lineHeights = heights
-        // Item 115: line indices shift here, so every window is
-        // dropped — windows are cheap to rebuild (bounded chars),
-        // unlike heights, which the code above preserves.
-        winStart = IntArray(max(64, needed + 8)) { -1 }
-        winPixelX = FloatArray(max(64, needed + 8))
-        lineCount = needed
-        // measuredSum/Count are approximations after edits; recompute
-        // lazily is overkill — drop them to the known prefix only.
-        measuredSum = 0
-        measuredCount = 0
-        for (i in 0 until lineCount) {
-            val h = lineHeights[i]
-            if (h >= 0) {
-                measuredSum += h
-                measuredCount++
+        val deltaLines = newStarts.size - removedLines
+        val tailIndex = firstLine + 1 + removedLines
+        val tailCount = lineCount - tailIndex
+        // Heights of the replaced lines leave the measured pool.
+        for (l in firstLine..firstLine + removedLines) {
+            if (l < lineHeights.size && lineHeights[l] >= 0) {
+                measuredSum -= lineHeights[l]
+                measuredCount--
+                lineHeights[l] = -1
             }
         }
+        if (deltaLines == 0) {
+            for (i in newStarts.indices) {
+                lineStarts[firstLine + 1 + i] = newStarts[i]
+            }
+            for (l in firstLine..firstLine + removedLines) {
+                winStart[l] = -1
+                winPixelX[l] = 0f
+            }
+            for (i in 0 until tailCount) {
+                lineStarts[tailIndex + i] += charDelta
+            }
+            return
+        }
+        val needed = lineCount + deltaLines
+        if (needed > lineStarts.size) {
+            val cap = maxOf(needed, lineStarts.size * 2)
+            lineStarts = lineStarts.copyOf(cap)
+            lineHeights = lineHeights.copyOf(cap).also {
+                for (i in lineCount until cap) it[i] = -1
+            }
+            winStart = winStart.copyOf(cap).also {
+                for (i in lineCount until cap) it[i] = -1
+            }
+            winPixelX = winPixelX.copyOf(cap)
+        }
+        val dest = firstLine + 1 + newStarts.size
+        System.arraycopy(lineStarts, tailIndex, lineStarts, dest, tailCount)
+        System.arraycopy(lineHeights, tailIndex, lineHeights, dest, tailCount)
+        System.arraycopy(winStart, tailIndex, winStart, dest, tailCount)
+        System.arraycopy(winPixelX, tailIndex, winPixelX, dest, tailCount)
+        for (i in newStarts.indices) {
+            lineStarts[firstLine + 1 + i] = newStarts[i]
+            lineHeights[firstLine + 1 + i] = -1
+            winStart[firstLine + 1 + i] = -1
+            winPixelX[firstLine + 1 + i] = 0f
+        }
+        // The edited first line's window is stale; tail windows
+        // keep their line-relative geometry (text unchanged).
+        winStart[firstLine] = -1
+        winPixelX[firstLine] = 0f
+        for (i in 0 until tailCount) {
+            lineStarts[dest + i] += charDelta
+        }
+        lineCount = needed
     }
 
     // ------------------------------------------------------------------
@@ -437,6 +531,7 @@ class FastEditorView @JvmOverloads constructor(
      * off-screen. All appearance changes funnel through here.
      */
     private fun resetLayoutState() {
+        widestLinePx = -1
         layoutCache.clear()
         clearWindowState()
         for (i in lineHeights.indices) lineHeights[i] = -1
@@ -512,6 +607,10 @@ class FastEditorView @JvmOverloads constructor(
     // ------------------------------------------------------------------
     // Layout cache (per visible line)
     // ------------------------------------------------------------------
+    // Widest line width seen so far (px), maintained as layouts
+    // are built; -1 = recompute from the (<=220-entry) cache.
+    private var widestLinePx: Int = -1
+
     private val layoutCache = object : LinkedHashMap<Int, StaticLayout>(64, 0.75f, true) {
         override fun removeEldestEntry(
             eldest: MutableMap.MutableEntry<Int, StaticLayout>
@@ -874,10 +973,28 @@ class FastEditorView @JvmOverloads constructor(
         // off the layout's own shaping (a mid-word window edge loses
         // its joining form), which only ever shifts text at the far
         // window edge — the visible region sits 512 chars inside it.
+        // Audit Perf High: measuring the whole prefix of a very
+        // long line on the UI thread per window rebuild. When a
+        // previous window for this line exists, measure only the
+        // segment between the two window starts.
+        val prevWs = winStart[line]
         winStart[line] = winStartRel
-        winPixelX[line] = if (winStartRel >= 0) {
-            textPaint.measureText(buffer, docStart, start)
-        } else 0f
+        winPixelX[line] = when {
+            winStartRel < 0 -> 0f
+            prevWs >= 0 && prevWs != winStartRel -> {
+                val from = docStart + minOf(prevWs, winStartRel)
+                val to = docStart + maxOf(prevWs, winStartRel)
+                val seg = textPaint.measureText(buffer, from, to)
+                if (winStartRel > prevWs) winPixelX[line] + seg
+                else (winPixelX[line] - seg).coerceAtLeast(0f)
+            }
+            prevWs == winStartRel -> winPixelX[line]
+            else -> textPaint.measureText(buffer, docStart, start)
+        }
+        if (!wordWrap && layout.lineCount > 0) {
+            val w = (winPixelX[line] + layout.getLineWidth(0)).toInt()
+            if (w > widestLinePx) widestLinePx = w
+        }
         val blockH = blockHeight(layout)
         val prevH = lineHeights[line]
         if (prevH < 0) {
@@ -899,7 +1016,7 @@ class FastEditorView @JvmOverloads constructor(
      *  a windowed one. Every offset handed to the layout must be
      *  translated by this. */
     private fun layoutWinStart(line: Int): Int {
-        val ws = winStart[line]
+        val ws = if (line in winStart.indices) winStart[line] else -1
         return if (ws >= 0) lineStart(line) + ws else lineStart(line)
     }
 
@@ -908,7 +1025,9 @@ class FastEditorView @JvmOverloads constructor(
      *  windowed one. Every x read from the layout must be shifted
      *  by this to become a line-absolute x. */
     private fun layoutWinPixelX(line: Int): Float =
-        if (winStart[line] >= 0) winPixelX[line] else 0f
+        if (line in winStart.indices && winStart[line] >= 0) {
+            winPixelX[line]
+        } else 0f
 
     /** Average px per char of [line] — from the cached layout when
      *  there is one, else a short sample of the line itself. Only
@@ -1020,14 +1139,30 @@ class FastEditorView @JvmOverloads constructor(
 
     private fun maxScrollX(): Int {
         if (wordWrap) return 0
-        // Widest measured line so far (estimate grows as lines render).
-        var widest = 0
-        for (line in 0 until lineCount) {
-            val l = layoutCache[line] ?: continue
-            widest = max(widest, l.width)
+        // Audit High #5: this read layout.width — the BUILD width,
+        // NO_WRAP_LAYOUT_WIDTH (1,000,000px) in no-wrap mode — so
+        // the editor scrolled ~1M px into empty space, and it
+        // walked every line (disturbing LRU order via get) on
+        // every frame. Real width is getLineWidth + window origin.
+        if (widestLinePx < 0) {
+            var widest = 0
+            for ((line, l) in layoutCache) {
+                val w = (layoutWinPixelX(line) +
+                    if (l.lineCount > 0) l.getLineWidth(0) else 0f).toInt()
+                if (w > widest) widest = w
+            }
+            widestLinePx = widest
         }
         val avail = width - gutterWidthPx() - paddingLeft - paddingRight
-        return (widest - avail).coerceAtLeast(0)
+        return (widestLinePx - avail).coerceAtLeast(0)
+    }
+
+    fun scrollToX(x: Int) {
+        val clamped = x.coerceIn(0, maxScrollX())
+        if (clamped != scrollXPos) {
+            scrollXPos = clamped
+            invalidate()
+        }
     }
 
     /** Bring [offset] into view (find reveal, go-to-line, cursor). */
@@ -1081,15 +1216,32 @@ class FastEditorView @JvmOverloads constructor(
      * for far jumps (go-to-line, fast-scroll drags).
      */
     private fun lineTopEstimate(line: Int): Int {
+        // Audit Perf High: this summed from line 0 on every call —
+        // O(lineCount) per frame in a 100K-line file. Sum from the
+        // draw anchor instead (callers ask about visible/nearby
+        // lines); far targets use the average-height estimate and
+        // the post-draw re-land (scrollToOffset) refines them.
+        val target = line.coerceIn(0, lineCount)
         val avg = avgLineHeight().toInt().coerceAtLeast(1)
-        var y = 0L
-        var i = 0
-        while (i < line && i < lineCount) {
-            val h = lineHeights[i]
-            y += if (h >= 0) h else avg
-            i++
+        val anchor = anchorLine.coerceIn(0, lineCount)
+        val dist = target - anchor
+        if (dist > 2048 || dist < -2048) {
+            return (anchorY + dist.toLong() * avg)
+                .coerceAtLeast(0).toInt()
         }
-        return y.toInt()
+        var y = anchorY.toLong()
+        if (dist >= 0) {
+            for (i in anchor until target) {
+                val h = lineHeights[i]
+                y += if (h >= 0) h else avg
+            }
+        } else {
+            for (i in target until anchor) {
+                val h = lineHeights[i]
+                y -= if (h >= 0) h else avg
+            }
+        }
+        return y.coerceAtLeast(0).toInt()
     }
 
     private fun lineTopPx(line: Int): Int = lineTopEstimate(line)
@@ -2190,26 +2342,27 @@ class FastEditorView @JvmOverloads constructor(
         val b = selectionEnd
         val lineA = lineOfOffset(a)
         val lineB = lineOfOffset(b)
-        // Item 115: each edge's line is laid out around that edge,
-        // converted through the window's origin.
-        val layoutA = layoutForLine(lineA, anchorOffset = a)
-        val layoutB = layoutForLine(lineB, anchorOffset = b)
-        val localA = a - layoutWinStart(lineA)
-        val localB = b - layoutWinStart(lineB)
-        val rowA = layoutA.getLineForOffset(localA)
-        val rowB = layoutB.getLineForOffset(localB)
-        val top = lineTopEstimate(lineA) - scrollYPos + paddingTop +
-            layoutA.getLineTop(rowA)
-        val bottom = lineTopEstimate(lineB) - scrollYPos + paddingTop +
-            layoutB.getLineBottom(rowB)
         val textLeft = gutterWidthPx() + paddingLeft - scrollXPos
+        // Audit High #7: resolve edge a completely (window origin,
+        // x, top) BEFORE laying out edge b — on one very long
+        // line the second layoutForLine rebuilds the window around
+        // b and overwrites winStart/winPixelX, so mixing the two
+        // windows' metadata gave a wrong rect.
+        val layoutA = layoutForLine(lineA, anchorOffset = a)
+        val localA = a - layoutWinStart(lineA)
+        val xa = (textLeft + layoutWinPixelX(lineA) +
+            layoutA.getPrimaryHorizontal(localA)).toInt()
+        val top = lineTopEstimate(lineA) - scrollYPos + paddingTop +
+            layoutA.getLineTop(layoutA.getLineForOffset(localA))
+        val layoutB = layoutForLine(lineB, anchorOffset = b)
+        val localB = b - layoutWinStart(lineB)
+        val xb = (textLeft + layoutWinPixelX(lineB) +
+            layoutB.getPrimaryHorizontal(localB)).toInt()
+        val bottom = lineTopEstimate(lineB) - scrollYPos + paddingTop +
+            layoutB.getLineBottom(layoutB.getLineForOffset(localB))
         val left: Int
         val right: Int
         if (lineA == lineB) {
-            val xa = (textLeft + layoutWinPixelX(lineA) +
-                layoutA.getPrimaryHorizontal(localA)).toInt()
-            val xb = (textLeft + layoutWinPixelX(lineA) +
-                layoutA.getPrimaryHorizontal(localB)).toInt()
             left = min(xa, xb)
             right = max(xa, xb)
         } else {
@@ -2279,15 +2432,35 @@ class FastEditorView @JvmOverloads constructor(
                 val a = if (composingStart >= 0) composingStart else selectionStart
                 val b = if (composingStart >= 0) composingEnd else selectionEnd
                 val ins = capitalizedAt(normalizeArabicForms(text.toString()), a)
-                // Apply the edit, then re-mark the composing range.
+                // Audit Perf High: composing updates arrive per
+                // keystroke (Gboard/Persian). They used to rebuild
+                // the whole line index and clear the whole layout
+                // cache each time. Splice like replaceRange does
+                // and invalidate only the touched lines.
                 val start = a
+                val firstLine = lineOfOffset(a)
+                val removedLines = lineOfOffset(b) - firstLine
+                val charDelta = ins.length - (b - a)
                 buffer.replace(a, b, ins)
-                rebuildLineIndexAfterComposing(a, b, ins)
+                widestLinePx = -1
+                spliceLineIndex(firstLine, removedLines, ins, a, charDelta)
+                val deltaLines = ins.count { it == '\n' } - removedLines
+                if (deltaLines == 0) {
+                    for (l in firstLine..firstLine + removedLines) {
+                        layoutCache.remove(l)
+                    }
+                } else {
+                    val it = layoutCache.keys.iterator()
+                    while (it.hasNext()) {
+                        if (it.next() >= firstLine) it.remove()
+                    }
+                }
                 composingStart = start
                 composingEnd = start + ins.length
                 selStart = composingEnd
                 selEnd = composingEnd
-                layoutCache.clear()
+                anchorY = lineTopEstimate(firstLine)
+                anchorLine = firstLine
                 onTextChanged?.invoke(a, b - a, ins)
                 invalidate()
                 notifyImeSelection()
@@ -2295,9 +2468,13 @@ class FastEditorView @JvmOverloads constructor(
             }
 
             override fun finishComposingText(): Boolean {
+                // Only the composing line's underline goes away —
+                // not the whole layout cache (audit Perf High).
+                if (composingStart >= 0) {
+                    layoutCache.remove(lineOfOffset(composingStart))
+                }
                 composingStart = -1
                 composingEnd = -1
-                layoutCache.clear()
                 invalidate()
                 notifyImeSelection()
                 return true
@@ -2407,12 +2584,6 @@ class FastEditorView @JvmOverloads constructor(
         }
     }
 
-    /** Composing edits bypass replaceRange (the composing range must
-     *  survive the edit), so the line index is rebuilt wholesale —
-     *  a tight O(n) char scan, a millisecond-scale cost per update. */
-    private fun rebuildLineIndexAfterComposing(a: Int, b: Int, ins: String) {
-        rebuildLineIndex()
-    }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (readOnly) return super.onKeyDown(keyCode, event)
@@ -2465,10 +2636,77 @@ class FastEditorView @JvmOverloads constructor(
         ensureCursorVisible()
     }
 
+    // --- Accessibility (audit High) ----------------------------------
+    // A custom-drawn editor is invisible to TalkBack unless it
+    // describes itself: expose the text (capped — a 5MB document
+    // must not ride in an accessibility event), the selection, and
+    // the standard edit actions, and honour those actions.
+    override fun onInitializeAccessibilityNodeInfo(
+        info: AccessibilityNodeInfo
+    ) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = "android.widget.EditText"
+        info.isEditable = !readOnly
+        info.isMultiLine = true
+        val sample = textSample(100_000)
+        info.text = sample
+        info.setTextSelection(
+            selectionStart.coerceAtMost(sample.length),
+            selectionEnd.coerceAtMost(sample.length)
+        )
+        info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_COPY)
+        info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_PASTE)
+        info.addAction(
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_SELECTION
+        )
+        info.addAction(
+            AccessibilityNodeInfo.AccessibilityAction(
+                ACTION_SELECT_ALL_CUSTOM,
+                context.getString(R.string.menu_select_all)
+            )
+        )
+        if (!readOnly) {
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CUT)
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT)
+        }
+    }
+
+    override fun performAccessibilityAction(
+        action: Int, arguments: android.os.Bundle?
+    ): Boolean {
+        return when (action) {
+            AccessibilityNodeInfo.ACTION_COPY -> { copySelection(); true }
+            AccessibilityNodeInfo.ACTION_CUT -> { cutSelection(); true }
+            AccessibilityNodeInfo.ACTION_PASTE -> { pasteClipboard(); true }
+            ACTION_SELECT_ALL_CUSTOM -> {
+                selectAllText(); true
+            }
+            AccessibilityNodeInfo.ACTION_SET_SELECTION -> {
+                val a = arguments?.getInt(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT
+                ) ?: return false
+                val b = arguments.getInt(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT
+                )
+                setSelection(a, b); true
+            }
+            AccessibilityNodeInfo.ACTION_SET_TEXT -> {
+                if (readOnly) false else {
+                    val t = arguments?.getCharSequence(
+                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE
+                    )?.toString() ?: return false
+                    replaceRange(0, buffer.length, t); true
+                }
+            }
+            else -> super.performAccessibilityAction(action, arguments)
+        }
+    }
+
     init {
         isFocusable = true
         isFocusableInTouchMode = true
         isClickable = true
         isLongClickable = true
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
     }
 }

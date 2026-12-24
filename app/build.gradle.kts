@@ -11,8 +11,8 @@ android {
         applicationId = "com.kiaashkan.editnote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 30
-        versionName = "1.5.3"
+        versionCode = 33
+        versionName = "1.5.6"
     }
 
     buildTypes {

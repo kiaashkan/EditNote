@@ -195,10 +195,20 @@ class AppSettings(context: Context) {
             // mono stay; the other four slots take his hex values.
             // (Slot ids are historical: "blue" now shows Pink, "teal"
             // shows Cream — the ids only key the stored preference.)
-            ACCENT_BLUE -> Color.rgb(255, 204, 255) // #FFCCFF — Pink
-            ACCENT_PURPLE -> Color.rgb(76, 0, 153) // #4C0099
-            ACCENT_TEAL -> Color.rgb(255, 255, 204) // #FFFFCC — Cream
-            ACCENT_GREEN -> Color.rgb(0, 102, 51) // #006633
+            // Audit UX High: KiA's pastel Pink/Cream are ~1.1-1.2:1
+            // on the light surface — effectively invisible. Same
+            // hues, theme-adapted like mono already was: pastels
+            // stay on dark (13.8:1 / 18.4:1), light gets deep
+            // variants (5.2:1 / 5.6:1). Green/Purple likewise flip
+            // for dark, where the light values were 2.7:1 / 1.6:1.
+            ACCENT_BLUE -> if (dark) Color.rgb(255, 204, 255)
+                else Color.rgb(194, 24, 91) // Pink
+            ACCENT_PURPLE -> if (dark) Color.rgb(179, 136, 255)
+                else Color.rgb(76, 0, 153)
+            ACCENT_TEAL -> if (dark) Color.rgb(255, 255, 204)
+                else Color.rgb(122, 92, 0) // Cream -> deep amber
+            ACCENT_GREEN -> if (dark) Color.rgb(102, 187, 106)
+                else Color.rgb(0, 102, 51)
             ACCENT_MONO -> if (dark) Color.WHITE else Color.rgb(17, 17, 17)
             else -> Color.rgb(244, 102, 88) // orange (default) — the logo color #F46658
         }

@@ -142,7 +142,6 @@
     <string name="chevron">›</string>
     <string name="no_email_app">Aucune app e-mail disponible</string>
     <string name="no_browser">Aucun navigateur disponible</string>
-    <string name="large_file_status">Fichier volumineux : retour à la ligne désactivé pour un défilement fluide</string>
     <string name="reread_failed_fmt">Impossible de relire le fichier : %1$s</string>
     <string name="encoding_skipped">Changement d’encodage ignoré — le document a changé pendant sa relecture</string>
     <string name="encoding_set_fmt">Encodage : %1$s</string>

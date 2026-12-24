@@ -138,15 +138,33 @@ class Reminders(context: Context) {
                     context, Uri.parse(reminder.uri), reminder.name
                 ).addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
                 ),
                 PendingIntent.FLAG_UPDATE_CURRENT or
                     PendingIntent.FLAG_IMMUTABLE
             )
-            am.setAlarmClock(
-                AlarmManager.AlarmClockInfo(reminder.triggerAt, showIntent),
-                pi
-            )
+            try {
+                am.setAlarmClock(
+                    AlarmManager.AlarmClockInfo(reminder.triggerAt, showIntent),
+                    pi
+                )
+            } catch (e: SecurityException) {
+                // Audit High #6: alarm-clock alarms are exempt from
+                // SCHEDULE_EXACT_ALARM, but some OEM builds still
+                // throw when exact-alarm access was revoked
+                // (API 31-32). Never crash the caller (BootReceiver
+                // included) — fall back to an inexact doze-safe
+                // alarm, which needs no permission.
+                try {
+                    am.setAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP, reminder.triggerAt, pi
+                    )
+                } catch (ignored: Exception) {
+                    // Stored reminder stays; rescheduleAll retries
+                    // on boot / package replace / time change.
+                }
+            }
         }
 
         fun cancel(context: Context, uri: String) {
@@ -165,8 +183,11 @@ class Reminders(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java)
                 ?: return
             val existing = nm.getNotificationChannel(CHANNEL_ID)
-            if (existing != null && existing.sound != null) return
-            if (existing != null) nm.deleteNotificationChannel(CHANNEL_ID)
+            // Audit High #6: an existing channel is the USER's —
+            // sound == null may mean they muted reminders in
+            // system Settings. Deleting + recreating silently
+            // un-muted them. Respect whatever exists.
+            if (existing != null) return
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 context.getString(R.string.notif_channel_reminders),

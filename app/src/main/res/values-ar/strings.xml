@@ -142,7 +142,6 @@
     <string name="chevron">‹</string>
     <string name="no_email_app">لا تطبيق بريد متاح</string>
     <string name="no_browser">لا متصفح متاح</string>
-    <string name="large_file_status">ملف كبير: أُوقف التفاف النص لتمرير سلس</string>
     <string name="reread_failed_fmt">تعذرت إعادة قراءة الملف: %1$s</string>
     <string name="encoding_skipped">تم تخطي تغيير الترميز — تغيّر المستند أثناء إعادة قراءته</string>
     <string name="encoding_set_fmt">الترميز: %1$s</string>

@@ -142,7 +142,6 @@
     <string name="chevron">›</string>
     <string name="no_email_app">E-posta uygulaması yok</string>
     <string name="no_browser">Tarayıcı yok</string>
-    <string name="large_file_status">Büyük dosya: akıcı kaydırma için sözcük kaydırma kapatıldı</string>
     <string name="reread_failed_fmt">Dosya yeniden okunamadı: %1$s</string>
     <string name="encoding_skipped">Kodlama değişikliği atlandı — belge yeniden okunurken değişti</string>
     <string name="encoding_set_fmt">Kodlama: %1$s</string>

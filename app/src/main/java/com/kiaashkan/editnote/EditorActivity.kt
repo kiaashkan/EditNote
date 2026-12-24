@@ -68,13 +68,6 @@ class EditorActivity : BaseActivity() {
         var encoding: String = "UTF-8",
         /** Syntax choice: SyntaxHighlighter.AUTO, NONE, or a language id. */
         var syntax: String = SyntaxHighlighter.AUTO,
-        /** Set once the "large file: wrap off" note has been shown. */
-        var largeWrapToastShown: Boolean = false,
-        /** Longest single line, measured during the background
-         *  load (item 64): one enormous line is as expensive to
-         *  wrap as a whole large file, so it triggers the same
-         *  large-file mode. 0 = not measured (drafts). */
-        var maxLine: Int = 0,
         /** True while the background loader (item 64) is reading
          *  this document; the editor shows a spinner and stays
          *  read-only until the content lands. */
@@ -88,7 +81,26 @@ class EditorActivity : BaseActivity() {
          *  write is denied despite looking writable. Cleared when
          *  the doc is rebound to a user-picked location. */
         var readOnlySource: Boolean = false
-    )
+    ) {
+        // Per-tab state (audit High #1/#4): cursor range, scroll,
+        // read-only toggle and undo/redo history belong to the
+        // DOCUMENT, not the activity — switching tabs (or the
+        // activity being recreated) must not lose or mix them.
+        var selectionEnd: Int = 0
+        var scrollY: Int = 0
+        var scrollX: Int = 0
+        var readOnly: Boolean = false
+        val undoStack = ArrayDeque<Snapshot>()
+        val redoStack = ArrayDeque<Snapshot>()
+        var baseline: String = text
+        var baselineCursor: Int = 0
+        var undoSnapshotChars: Int = 0
+        var editedSinceBaseline: Boolean = false
+    }
+
+    /** One undo/redo step: the text AND where the cursor was, so
+     *  undo does not throw the cursor to the end of the file. */
+    private class Snapshot(val text: String, val cursor: Int)
 
     private lateinit var settings: AppSettings
     private lateinit var palette: Palette
@@ -137,7 +149,6 @@ class EditorActivity : BaseActivity() {
 
     private val docs = mutableListOf<Doc>()
     private var active = 0
-    private var readOnly = false
     private var suppress = false
     private var applyingIndent = false
     private var appliedSignature: String = ""
@@ -145,17 +156,14 @@ class EditorActivity : BaseActivity() {
     private var lastQuery = ""
     private var lastFindIndex = -1
 
-    private val undoStack = ArrayDeque<String>()
-    private val redoStack = ArrayDeque<String>()
-    private var baseline: String = ""
-    // Undo history holds FULL-TEXT snapshots. In a long file those are
-    // megabytes each; an unbounded stack (it was 100 snapshots) plus a
-    // full-text copy on every keystroke made the whole app — scrolling
-    // included — stutter from GC pressure (KiA, item 33). Snapshots now
-    // live under a total-size budget, and "is there anything to undo"
-    // is an O(1) flag instead of a whole-text comparison.
-    private var undoSnapshotChars = 0
-    private var editedSinceBaseline = false
+    // Undo history holds FULL-TEXT snapshots, per document (audit
+    // High #4 — the README always promised per-tab undo). In a long
+    // file those are megabytes each; an unbounded stack plus a
+    // full-text copy on every keystroke made the whole app stutter
+    // from GC pressure (KiA, item 33), so snapshots live under a
+    // total-size budget per doc, and "is there anything to undo" is
+    // an O(1) flag instead of a whole-text comparison.
+    private val activeDoc: Doc? get() = docs.getOrNull(active)
 
     // Scrolling lives inside the FastEditorView engine now (item
     // 51): its own OverScroller fling replaced the old observe-and-
@@ -172,24 +180,26 @@ class EditorActivity : BaseActivity() {
         }
     }
     private val historyRunnable = Runnable {
+        val doc = activeDoc ?: return@Runnable
         val current = editor.textString()
-        if (current != baseline) {
-            pushUndoSnapshot(baseline)
-            redoStack.clear()
-            baseline = current
-            editedSinceBaseline = false
+        if (current != doc.baseline) {
+            pushUndoSnapshot(doc, Snapshot(doc.baseline, doc.baselineCursor))
+            doc.redoStack.clear()
+            doc.baseline = current
+            doc.baselineCursor = editor.selectionStart
+            doc.editedSinceBaseline = false
             updateUndoRedoButtons()
         }
     }
 
-    private fun pushUndoSnapshot(snapshot: String) {
-        undoStack.addLast(snapshot)
-        undoSnapshotChars += snapshot.length
+    private fun pushUndoSnapshot(doc: Doc, snapshot: Snapshot) {
+        doc.undoStack.addLast(snapshot)
+        doc.undoSnapshotChars += snapshot.text.length
         val budget = 4_000_000
-        while (undoStack.size > 1 &&
-            (undoStack.size > 100 || undoSnapshotChars > budget)
+        while (doc.undoStack.size > 1 &&
+            (doc.undoStack.size > 100 || doc.undoSnapshotChars > budget)
         ) {
-            undoSnapshotChars -= undoStack.removeFirst().length
+            doc.undoSnapshotChars -= doc.undoStack.removeFirst().text.length
         }
     }
     private val highlightRunnable = Runnable { applyHighlighting() }
@@ -244,12 +254,23 @@ class EditorActivity : BaseActivity() {
         editor.textColor = palette.textPrimary
         editor.accentColor = palette.accent
 
-        docs.addAll(resolveInitialDocs())
-        if (docs.isEmpty()) docs.add(newDraftDoc(getString(R.string.untitled)))
-        active = 0
+        // Audit High #1: rotation / theme / language change /
+        // process death recreate this activity. The session saved
+        // in onPause/onSaveInstanceState (tabs, cursor, scroll,
+        // per-tab settings, unsaved text, pending reminder) wins
+        // over the launching intent, which would reopen only the
+        // first file and lose everything else.
+        val restored = if (savedInstanceState != null) {
+            restoreSession(savedInstanceState)
+        } else false
+        if (!restored) {
+            docs.addAll(resolveInitialDocs())
+            if (docs.isEmpty()) docs.add(newDraftDoc(getString(R.string.untitled)))
+            active = 0
+        }
         applyEditorSettings()
-        loadDocIntoEditor(docs[0])
-        if (docs[0].pendingLoad) startLoad(docs[0])
+        loadDocIntoEditor(docs[active])
+        docs.filter { it.pendingLoad }.forEach { startLoad(it) }
         editor.post { refreshLineNumbers() }
         buildAccessoryBar()
         renderTabs()
@@ -270,7 +291,10 @@ class EditorActivity : BaseActivity() {
                 val doc = docs.getOrNull(active)
                 if (doc != null) {
                     doc.dirty = true
-                    editedSinceBaseline = true
+                    if (!doc.editedSinceBaseline) {
+                        doc.baselineCursor = start
+                    }
+                    doc.editedSinceBaseline = true
                     lastFindIndex = -1
                     if (!doc.needsDestination) {
                         statusView.text = getString(R.string.status_unsaved)
@@ -364,15 +388,37 @@ class EditorActivity : BaseActivity() {
     override fun onPause() {
         super.onPause()
         // Item 75 (KiA: low battery, nothing runs underneath):
-        // settle the pending undo snapshot now, save, then cancel
-        // EVERY pending callback — no autosave, history or
-        // highlight timer may fire while the app is in the
-        // background. The next edit after onResume re-schedules
-        // them, and onPause already saved everything dirty.
-        if (editedSinceBaseline) historyRunnable.run()
+        // settle the pending undo snapshot now, then cancel EVERY
+        // pending callback — no autosave, history or highlight
+        // timer may fire while the app is in the background.
+        if (activeDoc?.editedSinceBaseline == true) historyRunnable.run()
         stashActive()
-        docs.filter { it.dirty }.forEach { saveDoc(it, silent = true) }
+        // Audit High #2: autosave=off means NO automatic write to
+        // the user's file — not here, not on tab close, not on
+        // exit. Unsaved text still goes to EditNote's private
+        // recovery session (persistSession below), so rotation /
+        // process death cannot lose it; it just is not written
+        // over the real file until the user saves. Drafts (no
+        // destination yet) always persist to their draft file.
+        docs.filter { it.dirty }.forEach { doc ->
+            if (settings.autosave || doc.needsDestination) {
+                saveDoc(doc, silent = true)
+            }
+        }
+        persistSession()
         handler.removeCallbacksAndMessages(null)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // Audit High #1: the Bundle only carries a flag (document
+        // text can be megabytes — far past the Binder limit); the
+        // session itself lives in private files, see persistSession.
+        if (activeDoc?.editedSinceBaseline == true) historyRunnable.run()
+        stashActive()
+        persistSession()
+        outState.putBoolean(STATE_SESSION, true)
+        outState.putInt(STATE_ACTIVE, active)
     }
 
     override fun onDestroy() {
@@ -386,13 +432,179 @@ class EditorActivity : BaseActivity() {
 
     @Deprecated("Back may undo (setting) or leave after saving.")
     override fun onBackPressed() {
-        if (AppSettings(this).undoByBack &&
-            (undoStack.isNotEmpty() || editedSinceBaseline)
+        val doc = activeDoc
+        if (AppSettings(this).undoByBack && doc != null && !editor.readOnly &&
+            (doc.undoStack.isNotEmpty() || doc.editedSinceBaseline)
         ) {
             undo()
         } else {
             finishWithSave()
         }
+    }
+
+
+    // --- Session persistence (audit High #1) ----------------------------------
+    // Rotation, theme/language recreate() and process death all
+    // destroy this activity. The whole session — every tab with
+    // its cursor, scroll, encoding, syntax, read-only flag and
+    // UNSAVED text, plus a pending reminder — is written to
+    // private files in onPause/onSaveInstanceState and restored
+    // in onCreate when a saved-state Bundle says we are being
+    // recreated. Clean device files are re-read from their URI;
+    // dirty text travels in a recovery file (never written over
+    // the user's file — that stays autosave's / Save's job).
+    // A normal exit (finishWithSave / last tab closed) clears it.
+
+    private fun sessionDir(): File = File(filesDir, "session")
+
+    private fun encField(v: String?): String =
+        if (v.isNullOrEmpty()) "-"
+        else android.util.Base64.encodeToString(
+            v.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP
+        )
+
+    private fun decField(v: String): String? =
+        if (v == "-") null else try {
+            String(android.util.Base64.decode(v, android.util.Base64.NO_WRAP), Charsets.UTF_8)
+        } catch (e: Exception) { null }
+
+    private var sessionCleared = false
+
+    private fun persistSession() {
+        // A normal exit clears the session and finishes; the
+        // onPause that follows must not resurrect it.
+        if (sessionCleared) return
+        try {
+            stashActive()
+            val dir = sessionDir().apply { mkdirs() }
+            val lines = mutableListOf<String>()
+            val pr = pendingReminder
+            lines.add(
+                listOf(
+                    "v1", active.toString(),
+                    encField(pr?.uri), encField(pr?.name),
+                    encField(pr?.snippet), (pr?.triggerAt ?: 0L).toString()
+                ).joinToString("\t")
+            )
+            docs.forEachIndexed { i, doc ->
+                var recovery = "-"
+                if (doc.dirty && !doc.pendingLoad) {
+                    recovery = "doc-$i.txt"
+                    val tmp = File(dir, "$recovery.tmp")
+                    tmp.writeText(doc.text)
+                    tmp.renameTo(File(dir, recovery))
+                }
+                lines.add(
+                    listOf(
+                        encField(doc.uri?.toString()), encField(doc.name),
+                        encField(doc.encoding), encField(doc.syntax),
+                        if (doc.dirty) "1" else "0",
+                        if (doc.needsDestination) "1" else "0",
+                        if (doc.readOnlySource) "1" else "0",
+                        if (doc.readOnly) "1" else "0",
+                        doc.selection.toString(), doc.selectionEnd.toString(),
+                        doc.scrollY.toString(), doc.scrollX.toString(),
+                        encField(doc.draftFile?.name), recovery
+                    ).joinToString("\t")
+                )
+            }
+            val metaTmp = File(dir, "meta.tmp")
+            metaTmp.writeText(lines.joinToString("\n"))
+            metaTmp.renameTo(File(dir, "meta.txt"))
+            // Drop recovery files of tabs that no longer exist.
+            dir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("doc-") &&
+                    lines.none { it.endsWith("\t" + f.name) }
+                ) f.delete()
+            }
+        } catch (e: Exception) {
+            // Recovery is best-effort; never crash the editor for it.
+        }
+    }
+
+    private fun restoreSession(state: Bundle): Boolean {
+        return try {
+            if (!state.getBoolean(STATE_SESSION)) return false
+            val dir = sessionDir()
+            val meta = File(dir, "meta.txt")
+            if (!meta.isFile) return false
+            val lines = meta.readText().split("\n").filter { it.isNotBlank() }
+            if (lines.size < 2) return false
+            val head = lines[0].split("\t")
+            if (head.size < 6 || head[0] != "v1") return false
+            val restoredDocs = mutableListOf<Doc>()
+            for (line in lines.drop(1)) {
+                val f = line.split("\t")
+                if (f.size < 14) continue
+                val uri = decField(f[0])?.let { Uri.parse(it) }
+                val needsDest = f[5] == "1"
+                val draftName = decField(f[12])
+                val draftFile = if (needsDest) {
+                    File(File(filesDir, "drafts").apply { mkdirs() },
+                        draftName ?: "draft-${System.currentTimeMillis()}.txt")
+                } else null
+                val recovery = if (f[13] == "-") null else File(dir, f[13])
+                val doc = Doc(
+                    uri = uri,
+                    name = decField(f[1]) ?: getString(R.string.untitled),
+                    text = "",
+                    dirty = f[4] == "1",
+                    selection = f[8].toIntOrNull() ?: 0,
+                    needsDestination = needsDest,
+                    draftFile = draftFile,
+                    encoding = decField(f[2]) ?: settings.encoding,
+                    syntax = decField(f[3]) ?: SyntaxHighlighter.AUTO,
+                    pendingLoad = false,
+                    readOnlySource = f[6] == "1"
+                )
+                doc.readOnly = f[7] == "1"
+                doc.selectionEnd = f[9].toIntOrNull() ?: doc.selection
+                doc.scrollY = f[10].toIntOrNull() ?: 0
+                doc.scrollX = f[11].toIntOrNull() ?: 0
+                when {
+                    recovery != null && recovery.isFile -> {
+                        doc.text = recovery.readText()
+                        doc.baseline = doc.text
+                    }
+                    needsDest -> {
+                        // The draft scratch file IS the document
+                        // until first save — read it back (it was
+                        // written in onPause and never re-read).
+                        doc.text = draftFile?.takeIf { it.isFile }
+                            ?.readText() ?: ""
+                        doc.dirty = doc.text.isNotBlank()
+                        doc.baseline = doc.text
+                    }
+                    uri != null -> doc.pendingLoad = true
+                    else -> doc.baseline = doc.text
+                }
+                restoredDocs.add(doc)
+            }
+            if (restoredDocs.isEmpty()) return false
+            docs.clear()
+            docs.addAll(restoredDocs)
+            active = (head[1].toIntOrNull() ?: 0)
+                .coerceIn(0, docs.lastIndex)
+            val prUri = decField(head[2])
+            if (prUri != null) {
+                pendingReminder = Reminders.Reminder(
+                    prUri, decField(head[3]) ?: "",
+                    decField(head[4]) ?: "",
+                    head[5].toLongOrNull() ?: 0L
+                )
+            }
+            true
+        } catch (e: Exception) {
+            docs.clear()
+            false
+        }
+    }
+
+    private fun clearSession() {
+        sessionCleared = true
+        try {
+            sessionDir().deleteRecursively()
+        } catch (e: Exception) { /* best effort */ }
     }
 
     // --- Documents ---------------------------------------------------------------
@@ -494,29 +706,10 @@ class EditorActivity : BaseActivity() {
         Doc(uri = uri, name = name, text = "", encoding = settings.encoding,
             pendingLoad = true)
 
-    /** Length of the longest single line in [text] (chars). */
-    private fun longestLine(text: String): Int {
-        var maxLine = 0
-        var run = 0
-        for (ch in text) {
-            if (ch == '\n') {
-                if (run > maxLine) maxLine = run
-                run = 0
-            } else {
-                run++
-            }
-        }
-        if (run > maxLine) maxLine = run
-        return maxLine
-    }
-
-    /** One background read: decoded text, the encoding used, and
-     *  the longest line (for large-file mode). Throws on failure;
-     *  callers run this on ioExecutor only. */
-    private fun readDocSync(uri: Uri, encoding: String): Triple<String, String, Int> {
-        val (text, usedEncoding) = TextFileIo.read(this, uri, encoding)
-        return Triple(text, usedEncoding, longestLine(text))
-    }
+    /** One background read: decoded text and the encoding used.
+     *  Throws on failure; callers run this on ioExecutor only. */
+    private fun readDocSync(uri: Uri, encoding: String): Pair<String, String> =
+        TextFileIo.read(this, uri, encoding)
 
     /**
      * Fill [doc] from its URI in the background (KiA, item 64 —
@@ -565,9 +758,9 @@ class EditorActivity : BaseActivity() {
                 }
                 doc.text = result.first
                 doc.encoding = result.second
-                doc.maxLine = result.third
                 doc.pendingLoad = false
                 doc.dirty = false
+                resetHistory(doc)
                 if (doc === docs.getOrNull(active)) loadDocIntoEditor(doc)
                 renderTabs()
             }
@@ -579,20 +772,34 @@ class EditorActivity : BaseActivity() {
         if (!suppress) {
             doc.text = editor.textString()
             doc.selection = editor.selectionStart
+            doc.selectionEnd = editor.selectionEnd
+            doc.scrollY = editor.scrollYPos
+            doc.scrollX = editor.scrollXPos
         }
     }
 
     private fun loadDocIntoEditor(doc: Doc) {
         suppress = true
         editor.setTextContent(doc.text)
-        editor.setSelection(doc.selection.coerceIn(0, editor.textLength()))
+        editor.setSelection(
+            doc.selection.coerceIn(0, editor.textLength()),
+            doc.selectionEnd.coerceIn(0, editor.textLength())
+        )
         suppress = false
         editor.stopFling()
-        baseline = doc.text
-        undoStack.clear()
-        undoSnapshotChars = 0
-        editedSinceBaseline = false
-        redoStack.clear()
+        // Audit High #4: history is per-document — loading a tab
+        // must NOT clear it. Baseline only (re)anchors when this
+        // doc has no history yet (fresh open / reload).
+        if (doc.undoStack.isEmpty() && doc.redoStack.isEmpty() &&
+            !doc.editedSinceBaseline
+        ) {
+            doc.baseline = doc.text
+            doc.baselineCursor = doc.selection
+        }
+        editor.post {
+            editor.scrollToY(doc.scrollY)
+            editor.scrollToX(doc.scrollX)
+        }
         updateUndoRedoButtons()
         // Leading LRM pins Persian names to the left (item 94) —
         // see MainActivity's recents binding.
@@ -610,27 +817,15 @@ class EditorActivity : BaseActivity() {
         // A document still loading in the background (item 64)
         // shows the spinner and cannot be typed into yet.
         loadProgress.visibility = if (doc.pendingLoad) View.VISIBLE else View.GONE
-        editor.readOnly = readOnly || doc.pendingLoad
-        // Large-file mode (KiA, item 46; how real editors stay
-        // smooth): past ~200K characters, word wrap is the single
-        // most expensive layout mode a stock EditText has — every
-        // line must be broken and measured. Big files therefore open
-        // unwrapped (horizontal scroll) even when the setting is on;
-        // the Options menu can still force wrap back on for the
-        // session. Small files are untouched.
-        // One enormous line is as expensive to wrap as a whole
-        // large file (item 64), so it triggers the same mode.
-        val large = doc.text.length > LARGE_FILE_CHARS ||
-            doc.maxLine > MAX_LINE_CHARS
-        editor.wordWrap = settings.wordWrap && !large
-        if (large && settings.wordWrap && !doc.largeWrapToastShown) {
-            doc.largeWrapToastShown = true
-            Toast.makeText(
-                this,
-                getString(R.string.large_file_status),
-                Toast.LENGTH_LONG
-            ).show()
-        }
+        editor.readOnly = doc.readOnly || doc.pendingLoad
+        // The app's word-wrap setting decides, full stop (KiA,
+        // item 117): the old large-file guard (items 46/64/68)
+        // forced wrap off past ~200K chars or one enormous line
+        // and toasted about it, so a file he reads wrapped needed
+        // a manual re-toggle on every open. «دیفالت هرچی رو
+        // برنامه هست همون استفاده بشه» — whatever the setting
+        // says on this device is what the file opens with.
+        editor.wordWrap = settings.wordWrap
         refreshLineNumbers()
         applyHighlighting()
         // Audit fix: find state is per-document. Without this, the
@@ -644,8 +839,14 @@ class EditorActivity : BaseActivity() {
         }
     }
 
+    private fun settleHistory() {
+        handler.removeCallbacks(historyRunnable)
+        if (activeDoc?.editedSinceBaseline == true) historyRunnable.run()
+    }
+
     private fun switchTo(index: Int) {
         if (index == active || index !in docs.indices) return
+        settleHistory()
         stashActive()
         active = index
         loadDocIntoEditor(docs[active])
@@ -660,6 +861,7 @@ class EditorActivity : BaseActivity() {
                 return
             }
         }
+        settleHistory()
         stashActive()
         docs.add(doc)
         active = docs.lastIndex
@@ -669,7 +871,10 @@ class EditorActivity : BaseActivity() {
 
     private fun closeTab(index: Int) {
         if (index !in docs.indices) return
-        if (index == active) stashActive()
+        if (index == active) {
+            settleHistory()
+            stashActive()
+        }
         val doc = docs[index]
         if (doc.needsDestination && doc.text.isNotBlank()) {
             CardDialogs.confirm(
@@ -693,12 +898,13 @@ class EditorActivity : BaseActivity() {
             )
             return
         }
-        if (doc.dirty) saveDoc(doc, silent = true)
+        if (doc.dirty && !confirmCloseDirty(index, doc)) return
         doc.draftFile?.delete()
         val activeDocBefore = docs.getOrNull(active)
         docs.removeAt(index)
         if (docs.isEmpty()) {
-                finish()
+            clearSession()
+            finish()
             return
         }
         if (active > index) active -= 1
@@ -707,6 +913,40 @@ class EditorActivity : BaseActivity() {
         // so closing a background tab never loses cursor position or history.
         if (docs[active] !== activeDocBefore) loadDocIntoEditor(docs[active])
         renderTabs()
+    }
+
+    /**
+     * Audit High #2: closing a tab with unsaved changes. With
+     * autosave on (and a writable source) it saves first and only
+     * closes when the save actually landed. With autosave off, a
+     * read-only source, or a failed save, the user chooses Save /
+     * Discard / Cancel — the tab is never dropped silently.
+     * Returns true when the caller may remove the tab now.
+     */
+    private fun confirmCloseDirty(index: Int, doc: Doc): Boolean {
+        if (settings.autosave && !doc.readOnlySource) {
+            if (saveDoc(doc, silent = true)) return true
+        }
+        CardDialogs.confirm(
+            this, palette,
+            getString(R.string.save_q_fmt, doc.name),
+            getString(R.string.status_unsaved),
+            getString(R.string.save_ellipsis),
+            onPositive = {
+                if (doc.readOnlySource) {
+                    pendingCloseIndex = index
+                    promptSaveAs(doc)
+                } else if (saveDoc(doc, silent = false)) {
+                    closeTab(index)
+                }
+            },
+            negativeLabel = getString(R.string.discard_btn),
+            onNegative = {
+                doc.dirty = false
+                closeTab(index)
+            }
+        )
+        return false
     }
 
     private var lastTabSignature: String = ""
@@ -768,6 +1008,12 @@ class EditorActivity : BaseActivity() {
                         text = "✕"
                         textSize = 11f
                         setTextColor(fg)
+                        // Audit Accessibility High: 48dp touch
+                        // target + a spoken label, not a bare glyph.
+                        contentDescription = getString(R.string.menu_close_tab)
+                        gravity = Gravity.CENTER
+                        minWidth = (48 * density).toInt()
+                        minHeight = (48 * density).toInt()
                         setPadding(
                             (8 * density).toInt(), 0,
                             (5 * density).toInt(), 0
@@ -792,13 +1038,16 @@ class EditorActivity : BaseActivity() {
 
     // --- Saving --------------------------------------------------------------------
 
-    private fun saveDoc(doc: Doc, silent: Boolean) {
+    /** True when the document is safely stored (or was clean);
+     *  false when it is still unsaved (read-only source, write
+     *  error) — callers must not close/exit on false (High #2). */
+    private fun saveDoc(doc: Doc, silent: Boolean): Boolean {
         // Audit #3: a document still loading in the background has
         // only placeholder text — writing it would overwrite the
         // real file with nothing (the item-61 data-loss shape).
         // Nothing about a loading doc is saveable; its content
         // lands via startLoad and is clean when it arrives.
-        if (doc.pendingLoad) return
+        if (doc.pendingLoad) return !doc.dirty
         if (doc === docs.getOrNull(active)) stashActive()
         // Item 65 (behaviour set by KiA): a read-only-source
         // document can never be written back, and the user must
@@ -815,10 +1064,10 @@ class EditorActivity : BaseActivity() {
                     statusView.text =
                         getString(R.string.readonly_src_autosave)
                 } else {
-                    promptSaveAs()
+                    promptSaveAs(doc)
                 }
             }
-            return
+            return false
         }
         try {
             when {
@@ -826,17 +1075,20 @@ class EditorActivity : BaseActivity() {
                 doc.draftFile != null -> {
                     doc.draftFile!!.parentFile?.mkdirs()
                     doc.draftFile!!.writeText(doc.text)
+                    doc.dirty = false
                     if (doc === docs.getOrNull(active) && !silent) {
                         statusView.text = getString(R.string.status_draft_saved)
                     }
-                    return
+                    renderTabs()
+                    return true
                 }
-                else -> return
+                else -> return false
             }
             doc.dirty = false
             if (doc === docs.getOrNull(active)) setStatusSaved()
             if (!silent) Toast.makeText(this, getString(R.string.saved_toast), Toast.LENGTH_SHORT).show()
             renderTabs()
+            return true
         } catch (e: Exception) {
             if (!silent && e is SecurityException && doc.uri != null &&
                 doc === docs.getOrNull(active)
@@ -848,13 +1100,14 @@ class EditorActivity : BaseActivity() {
                 // "create a copy" via the picker, and the copy
                 // becomes the document's home.
                 doc.readOnlySource = true
-                promptSaveAs()
+                promptSaveAs(doc)
             } else {
                 if (doc === docs.getOrNull(active)) statusView.text = getString(R.string.save_failed)
                 if (!silent) {
                     Toast.makeText(this, getString(R.string.save_failed_fmt, e.message), Toast.LENGTH_LONG).show()
                 }
             }
+            return false
         }
     }
 
@@ -928,7 +1181,39 @@ class EditorActivity : BaseActivity() {
             )
             return
         }
-        docs.filter { it.dirty }.forEach { saveDoc(it, silent = true) }
+        // Audit High #2: exit follows the same rule as tab close.
+        // Autosave-on writable docs save silently; anything still
+        // unsaved afterwards (autosave off, read-only source, save
+        // error) asks Save / Discard / Cancel per document instead
+        // of exiting over it.
+        if (settings.autosave) {
+            docs.filter { it.dirty && !it.readOnlySource }
+                .forEach { saveDoc(it, silent = true) }
+        }
+        val unsaved = docs.firstOrNull { it.dirty }
+        if (unsaved != null) {
+            CardDialogs.confirm(
+                this, palette,
+                getString(R.string.save_q_fmt, unsaved.name),
+                getString(R.string.status_unsaved),
+                getString(R.string.save_ellipsis),
+                onPositive = {
+                    if (unsaved.readOnlySource) {
+                        pendingFinish = true
+                        promptSaveAs(unsaved)
+                    } else if (saveDoc(unsaved, silent = false)) {
+                        finishWithSave()
+                    }
+                },
+                negativeLabel = getString(R.string.discard_btn),
+                onNegative = {
+                    unsaved.dirty = false
+                    finishWithSave()
+                }
+            )
+            return
+        }
+        clearSession()
         finish()
     }
 
@@ -945,17 +1230,18 @@ class EditorActivity : BaseActivity() {
 
     // --- Undo / redo -----------------------------------------------------------------
 
-    private fun applyText(text: String) {
+    private fun applyText(doc: Doc, snapshot: Snapshot) {
         suppress = true
-        editor.setTextContent(text)
-        editor.setSelection(editor.textLength())
+        editor.setTextContent(snapshot.text)
+        // Audit High #4: cursor returns to where it was for this
+        // snapshot, never thrown to the end of the file.
+        editor.setSelection(snapshot.cursor.coerceIn(0, editor.textLength()))
         suppress = false
-        baseline = text
-        editedSinceBaseline = false
-        docs.getOrNull(active)?.let {
-            it.text = text
-            it.dirty = true
-        }
+        doc.baseline = snapshot.text
+        doc.baselineCursor = snapshot.cursor
+        doc.editedSinceBaseline = false
+        doc.text = snapshot.text
+        doc.dirty = true
         refreshLineNumbers()
         applyHighlighting()
         updateUndoRedoButtons()
@@ -967,32 +1253,47 @@ class EditorActivity : BaseActivity() {
     }
 
     private fun undo() {
+        // Audit High #4: read-only (or still-loading) documents
+        // cannot be mutated through undo either.
+        if (editor.readOnly) return
+        val doc = activeDoc ?: return
         handler.removeCallbacks(historyRunnable)
         val current = editor.textString()
-        if (current != baseline) {
-            redoStack.addLast(current)
-            applyText(baseline)
+        if (current != doc.baseline) {
+            doc.redoStack.addLast(Snapshot(current, editor.selectionStart))
+            applyText(doc, Snapshot(doc.baseline, doc.baselineCursor))
             return
         }
-        if (undoStack.isEmpty()) return
-        redoStack.addLast(current)
-        applyText(undoStack.removeLast())
+        if (doc.undoStack.isEmpty()) return
+        doc.redoStack.addLast(Snapshot(current, editor.selectionStart))
+        val target = doc.undoStack.removeLast()
+        doc.undoSnapshotChars -= target.text.length
+        applyText(doc, target)
     }
 
     private fun redo() {
-        if (redoStack.isEmpty()) return
-        pushUndoSnapshot(editor.textString())
-        applyText(redoStack.removeLast())
+        if (editor.readOnly) return
+        val doc = activeDoc ?: return
+        if (doc.redoStack.isEmpty()) return
+        handler.removeCallbacks(historyRunnable)
+        pushUndoSnapshot(
+            doc, Snapshot(editor.textString(), editor.selectionStart)
+        )
+        applyText(doc, doc.redoStack.removeLast())
     }
 
     private fun updateUndoRedoButtons() {
+        val doc = activeDoc
+        val editable = !editor.readOnly && doc?.pendingLoad != true
         val undoBtn = findViewById<ImageButton>(R.id.btnUndo) ?: return
-        val canUndo = undoStack.isNotEmpty() || editedSinceBaseline
+        val canUndo = editable && doc != null &&
+            (doc.undoStack.isNotEmpty() || doc.editedSinceBaseline)
         undoBtn.isEnabled = canUndo
         undoBtn.alpha = if (canUndo) 1f else 0.35f
         val redoBtn = findViewById<ImageButton>(R.id.btnRedo) ?: return
-        redoBtn.isEnabled = redoStack.isNotEmpty()
-        redoBtn.alpha = if (redoStack.isNotEmpty()) 1f else 0.35f
+        val canRedo = editable && doc?.redoStack?.isNotEmpty() == true
+        redoBtn.isEnabled = canRedo
+        redoBtn.alpha = if (canRedo) 1f else 0.35f
     }
 
     // --- Editor prefs, line numbers, highlighting, auto-indent -------------------------
@@ -1016,18 +1317,9 @@ class EditorActivity : BaseActivity() {
         editor.setTypeface(face)
         val spacingPx = settings.lineSpacingSp * resources.displayMetrics.scaledDensity
         editor.setLineSpacing(spacingPx, 1f)
-        // Large-file mode (item 46) wins over the raw setting for
-        // the document actually open — this runs on every resume
-        // and must not undo what loadDocIntoEditor decided. The
-        // condition must mirror loadDocIntoEditor's EXACTLY,
-        // including item 64's longest-line criterion: judging by
-        // total length alone re-enabled wrap on every resume for
-        // a small file with one enormous line — the exact layout
-        // cost large-file mode exists to avoid (audit, item 68).
-        val activeMaxLine = docs.getOrNull(active)?.maxLine ?: 0
-        editor.wordWrap = settings.wordWrap &&
-            editor.textLength() <= LARGE_FILE_CHARS &&
-            activeMaxLine <= MAX_LINE_CHARS
+        // Word wrap is the app setting, nothing else (item 117)
+        // — this runs on every resume and must not undo it.
+        editor.wordWrap = settings.wordWrap
         // Items 106/107: if a keyboard-facing flag changed, the
         // live keyboard session still holds the EditorInfo from
         // when it opened — restart the input so the new
@@ -1111,15 +1403,22 @@ class EditorActivity : BaseActivity() {
                 return
             }
             editor.codeBehaviors = true
+            // Audit UX High: the Default syntax palette was the
+            // light-theme one in BOTH themes (~2.8-3.7:1 on the
+            // dark surface). Dark gets brighter variants of the
+            // same hues, all >= 4.5:1 on #111111.
+            val dark = AppSettings(this).isDark(this)
+            fun rgb(r: Int, g: Int, b: Int) =
+                android.graphics.Color.rgb(r, g, b)
             val style = currentStyle() ?: EditorStyle(
                 id = EditorStyles.DEFAULT_ID, name = "Default",
                 background = palette.surface, foreground = palette.textPrimary,
-                keyword = android.graphics.Color.rgb(156, 39, 176),
-                string = android.graphics.Color.rgb(46, 125, 50),
-                comment = android.graphics.Color.rgb(140, 140, 140),
-                number = android.graphics.Color.rgb(21, 101, 192),
-                tag = android.graphics.Color.rgb(0, 105, 92),
-                property = android.graphics.Color.rgb(230, 81, 0)
+                keyword = if (dark) rgb(206, 147, 216) else rgb(156, 39, 176),
+                string = if (dark) rgb(129, 199, 132) else rgb(46, 125, 50),
+                comment = if (dark) rgb(158, 158, 160) else rgb(110, 110, 115),
+                number = if (dark) rgb(100, 181, 246) else rgb(21, 101, 192),
+                tag = if (dark) rgb(77, 208, 225) else rgb(0, 105, 92),
+                property = if (dark) rgb(255, 171, 145) else rgb(230, 81, 0)
             )
             // Small files: compute and apply SYNCHRONOUSLY (KiA,
             // item 58). The scan is ~5 ms per 30K chars on a desktop
@@ -1930,7 +2229,9 @@ class EditorActivity : BaseActivity() {
                     settings.wordWrap = !settings.wordWrap
                     editor.wordWrap = settings.wordWrap
                 },
-                MenuRow(getString(R.string.menu_read_only), readOnly) { setReadOnly(!readOnly) }
+                MenuRow(getString(R.string.menu_read_only), activeDoc?.readOnly == true) {
+                    setReadOnly(activeDoc?.readOnly != true)
+                }
             )
         )
     }
@@ -2016,9 +2317,10 @@ class EditorActivity : BaseActivity() {
                     } else {
                         doc.text = text
                         doc.encoding = chosen
-                        doc.maxLine = longestLine(text)
                         doc.dirty = false
                         doc.selection = 0
+                        doc.selectionEnd = 0
+                        resetHistory(doc)
                         if (doc === docs.getOrNull(active)) {
                             loadDocIntoEditor(doc)
                         }
@@ -2062,7 +2364,7 @@ class EditorActivity : BaseActivity() {
     }
 
     private fun setReadOnly(on: Boolean) {
-        readOnly = on
+        activeDoc?.readOnly = on
         // Compose with the load state (audit #3): turning Read
         // only OFF while a document is still loading must not
         // unblock editing of its placeholder text.
@@ -2072,6 +2374,18 @@ class EditorActivity : BaseActivity() {
         editor.isFocusable = !on
         if (on) editor.clearFocus()
         if (on) statusView.text = getString(R.string.status_read_only) else setStatusSaved()
+        updateUndoRedoButtons()
+    }
+
+    /** External text replacement (load / reload / re-read): the
+     *  old undo history no longer describes this document. */
+    private fun resetHistory(doc: Doc) {
+        doc.undoStack.clear()
+        doc.redoStack.clear()
+        doc.undoSnapshotChars = 0
+        doc.editedSinceBaseline = false
+        doc.baseline = doc.text
+        doc.baselineCursor = doc.selection
     }
 
     private fun reloadActive() {
@@ -2122,9 +2436,10 @@ class EditorActivity : BaseActivity() {
                     } else {
                         doc.text = result.first
                         doc.encoding = result.second
-                        doc.maxLine = result.third
                         doc.dirty = false
                         doc.selection = 0
+                        doc.selectionEnd = 0
+                        resetHistory(doc)
                         if (doc === docs.getOrNull(active)) {
                             loadDocIntoEditor(doc)
                         }
@@ -2264,20 +2579,23 @@ class EditorActivity : BaseActivity() {
     }
 
     private fun goToLine(line: Int) {
-        val text = editor.textString()
-        val lines = text.split("\n")
-        val target = line.coerceIn(1, lines.size)
-        var offset = 0
-        for (i in 0 until target - 1) offset += lines[i].length + 1
+        // Audit Perf High: the engine already indexes every line
+        // start — no whole-text copy + split per jump.
+        val offset = editor.offsetOfLine(line - 1)
         editor.requestFocus()
-        editor.setSelection(offset.coerceAtMost(text.length))
+        editor.setSelection(offset)
+        editor.scrollToOffset(offset)
     }
 
     // --- Save as -----------------------------------------------------------------------------
 
     private fun promptSaveAs() {
         val doc = docs.getOrNull(active) ?: return
-        stashActive()
+        promptSaveAs(doc)
+    }
+
+    private fun promptSaveAs(doc: Doc) {
+        stashActiveIf(doc)
         pendingDestinationDoc = doc
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -2292,7 +2610,7 @@ class EditorActivity : BaseActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK) {
-            if (requestCode == REQ_SAVE_DEST) {
+            if (requestCode == REQ_SAVE_DEST || requestCode == REQ_CREATE) {
                 pendingDestinationDoc = null
                 pendingFinish = false
                 pendingCloseIndex = -1
@@ -2352,14 +2670,14 @@ class EditorActivity : BaseActivity() {
                 } catch (e: Exception) {
                     Toast.makeText(this, getString(R.string.save_failed_fmt, e.message), Toast.LENGTH_LONG).show()
                 }
-                if (requestCode == REQ_SAVE_DEST) {
-                    val closeIndex = pendingCloseIndex
-                    pendingCloseIndex = -1
-                    if (closeIndex >= 0) closeTab(closeIndex)
-                    if (pendingFinish) {
-                        pendingFinish = false
-                        finishWithSave()
-                    }
+                // Both save flows continue a pending close/exit
+                // (audit High #2: read-only-source Save-copy too).
+                val closeIndex = pendingCloseIndex
+                pendingCloseIndex = -1
+                if (closeIndex >= 0 && !doc.dirty) closeTab(closeIndex)
+                if (pendingFinish) {
+                    pendingFinish = false
+                    finishWithSave()
                 }
             }
         }
@@ -2437,19 +2755,27 @@ class EditorActivity : BaseActivity() {
         editor.findFgRanges = fg
     }
 
-    /** All match start offsets for the current query (case-insensitive). */
+    // Match cache (audit Perf High): refreshFindCounter and
+    // applyFindHighlights both need the offsets, and the find
+    // field re-asks per keystroke. Cache keyed by query + edit
+    // stamp + length; the scan itself runs over the engine buffer
+    // without copying the document.
+    private var cachedMatchQuery: String? = null
+    private var cachedMatchStamp: Int = -1
+    private var cachedMatchLength: Int = -1
+    private var cachedMatches: List<Int> = emptyList()
+
     private fun matchOffsets(): List<Int> {
         if (lastQuery.isEmpty()) return emptyList()
-        val text = editor.textString()
-        val out = mutableListOf<Int>()
-        var from = 0
-        while (true) {
-            val idx = text.indexOf(lastQuery, startIndex = from, ignoreCase = true)
-            if (idx < 0) break
-            out.add(idx)
-            from = idx + 1
-            if (out.size > 9999) break
-        }
+        if (cachedMatchQuery == lastQuery &&
+            cachedMatchStamp == editCounter &&
+            cachedMatchLength == editor.textLength()
+        ) return cachedMatches
+        val out = editor.matchOffsets(lastQuery, 9999)
+        cachedMatchQuery = lastQuery
+        cachedMatchStamp = editCounter
+        cachedMatchLength = editor.textLength()
+        cachedMatches = out
         return out
     }
 
@@ -2487,9 +2813,8 @@ class EditorActivity : BaseActivity() {
 
     private fun findNext() {
         if (lastQuery.isEmpty()) return
-        val text = editor.textString()
-        var idx = text.indexOf(lastQuery, startIndex = lastFindIndex + 1, ignoreCase = true)
-        if (idx < 0) idx = text.indexOf(lastQuery, startIndex = 0, ignoreCase = true)
+        var idx = editor.indexOfIgnoreCase(lastQuery, lastFindIndex + 1)
+        if (idx < 0) idx = editor.indexOfIgnoreCase(lastQuery, 0)
         if (idx < 0) {
             if (findBar.visibility != View.VISIBLE) {
                 Toast.makeText(this, getString(R.string.not_found_fmt, lastQuery), Toast.LENGTH_SHORT).show()
@@ -2504,11 +2829,12 @@ class EditorActivity : BaseActivity() {
 
     private fun findPrev() {
         if (lastQuery.isEmpty()) return
-        val text = editor.textString()
         var idx = if (lastFindIndex > 0) {
-            text.lastIndexOf(lastQuery, startIndex = lastFindIndex - 1, ignoreCase = true)
+            editor.lastIndexOfIgnoreCase(lastQuery, lastFindIndex - 1)
         } else -1
-        if (idx < 0) idx = text.lastIndexOf(lastQuery, startIndex = text.length, ignoreCase = true)
+        if (idx < 0) idx = editor.lastIndexOfIgnoreCase(
+            lastQuery, editor.textLength()
+        )
         if (idx < 0) {
             if (findBar.visibility != View.VISIBLE) {
                 Toast.makeText(this, getString(R.string.not_found_fmt, lastQuery), Toast.LENGTH_SHORT).show()
@@ -2553,10 +2879,9 @@ class EditorActivity : BaseActivity() {
 
     private fun replaceNext(find: String, replacement: String) {
         if (editor.readOnly) return
-        val text = editor.textString()
         val start = editor.selectionEnd.coerceAtLeast(0)
-        var idx = text.indexOf(find, startIndex = start, ignoreCase = true)
-        if (idx < 0) idx = text.indexOf(find, startIndex = 0, ignoreCase = true)
+        var idx = editor.indexOfIgnoreCase(find, start)
+        if (idx < 0) idx = editor.indexOfIgnoreCase(find, 0)
         if (idx < 0) {
             Toast.makeText(this, getString(R.string.not_found_fmt, find), Toast.LENGTH_SHORT).show()
             return
@@ -2593,9 +2918,10 @@ class EditorActivity : BaseActivity() {
     private fun showStats() {
         val doc = docs.getOrNull(active) ?: return
         stashActive()
-        val text = editor.textString()
-        val words = text.split(Regex("\\s+")).count { it.isNotBlank() }
-        val lines = if (text.isEmpty()) 0 else text.count { it == '\n' } + 1
+        // Audit Perf High: count over the engine buffer in place —
+        // no whole-text copy and no split() of a huge file.
+        val (chars, words, lines) = editor.textStats()
+        val text = editor.textSample(8192)
         val syntaxLabel = when (doc.syntax) {
             SyntaxHighlighter.AUTO ->
                 SyntaxHighlighter.languageForExtension(doc.name)?.display?.let { getString(R.string.auto_suffix_fmt, it) }
@@ -2608,7 +2934,7 @@ class EditorActivity : BaseActivity() {
         CardDialogs.info(
             this, palette, getString(R.string.stats_title),
             getString(
-                R.string.stats_body, text.length, words, lines, doc.encoding,
+                R.string.stats_body, chars, words, lines, doc.encoding,
                 syntaxLabel, styleLabel, editor.highlightRanges.size, highlightDiag
             )
         )
@@ -2626,7 +2952,6 @@ class EditorActivity : BaseActivity() {
 
     companion object {
         private const val HISTORY_DELAY_MS = 600L
-        private const val LARGE_FILE_CHARS = 200_000
         private const val HIGHLIGHT_DELAY_MS = 500L
         private const val SYNC_HIGHLIGHT_MAX = 30_000
 
@@ -2635,13 +2960,11 @@ class EditorActivity : BaseActivity() {
         // HIGHLIGHT_CHUNK_SIZE; plans with at most
         // HIGHLIGHT_FULL_PLAN_CHUNKS chunks run to completion,
         // larger ones highlight a ±HIGHLIGHT_WINDOW_CHUNKS window
-        // around the cursor/viewport. A single line longer than
-        // MAX_LINE_CHARS triggers large-file mode on its own.
+        // around the cursor/viewport.
         private const val CHUNKED_HIGHLIGHT_MIN = 200_000
         private const val HIGHLIGHT_CHUNK_SIZE = 65_536
         private const val HIGHLIGHT_FULL_PLAN_CHUNKS = 40
         private const val HIGHLIGHT_WINDOW_CHUNKS = 10
-        private const val MAX_LINE_CHARS = 4_000
         private const val REQ_OPEN = 2002
         private const val REQ_CREATE = 2001
         private const val REQ_SAVE_DEST = 2003
@@ -2667,6 +2990,8 @@ class EditorActivity : BaseActivity() {
         private const val M_SYNTAX = 33
         private const val M_READ_ONLY = 8
         private const val M_SETTINGS = 9
+        private const val STATE_SESSION = "session_saved"
+        private const val STATE_ACTIVE = "session_active"
         private const val EXTRA_EXTERNAL_URI = "external_uri"
         private const val EXTRA_NAME = "display_name"
         private const val EXTRA_NEW_NAME = "new_name"

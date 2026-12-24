@@ -18,10 +18,7 @@ package com.kiaashkan.editnote
  * Pure Kotlin, no Android types, so the math is JVM-testable.
  */
 object LineWindow {
-    /** A line longer than this gets a windowed layout (wrap off).
-     *  Matches EditorActivity.MAX_LINE_CHARS — the same boundary
-     *  that forces large-file mode — so a line the guard already
-     *  treats as "enormous" is also the line the engine windows. */
+    /** A line longer than this gets a windowed layout (wrap off). */
     const val LONG_LINE_CHARS = 4_000
 
     /** Chars in one window. ~2 screenfuls of text at any size, and

@@ -25,11 +25,15 @@ class ReminderReceiver : BroadcastReceiver() {
         val uri = intent.getStringExtra(EXTRA_URI) ?: return
         val store = Reminders(context)
         val reminder = store.get(uri) ?: return
-        store.removeSilently(uri)
+        // Audit High #6: check the permission BEFORE dropping the
+        // reminder. Without it the notification cannot post, but
+        // the stored reminder survives — rescheduleAll / the next
+        // grant can still surface it instead of it vanishing.
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) return
+        store.removeSilently(uri)
         Reminders.ensureChannel(context)
         val nm = context.getSystemService(NotificationManager::class.java)
             ?: return
@@ -40,7 +44,9 @@ class ReminderReceiver : BroadcastReceiver() {
             val open = EditorActivity.externalIntent(
                 context, Uri.parse(reminder.uri), reminder.name
             ).addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
             )
             val contentIntent = PendingIntent.getActivity(
                 context, uri.hashCode(), open,

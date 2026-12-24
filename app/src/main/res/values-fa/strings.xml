@@ -142,7 +142,6 @@
     <string name="chevron">‹</string>
     <string name="no_email_app">برنامه ایمیلی در دسترس نیست</string>
     <string name="no_browser">مرورگری در دسترس نیست</string>
-    <string name="large_file_status">فایل بزرگ است: برای پیمایش روان، شکستن خطوط خاموش شد</string>
     <string name="reread_failed_fmt">بازخوانی فایل ممکن نشد: %1$s</string>
     <string name="encoding_skipped">تغییر کدگذاری انجام نشد — سند هنگام بازخوانی تغییر کرد</string>
     <string name="encoding_set_fmt">کدگذاری: %1$s</string>
